@@ -1,0 +1,453 @@
+//! Verified fixed-point Pan-Tompkins preprocessing cascade (`FILTER_FORM = 2`).
+//!
+//! Formally proved in AnTT (`#![total]`, 0 axioms):
+//! 1. Exact Direct Form II LP, HP, 5-point derivative, saturating SQR, and MVA transitions.
+//! 2. Zero runtime bounds checks on all circular buffers (`LP=12`, `HP=32`, `DR=4`, `MVA=30`).
+//! 3. Zero integer overflow/underflow and zero UB (exact two's-complement arithmetic).
+//! 4. Exact telescoping moving-window sum invariant (`acc ≡ list_sum buf`, 0 LSB drift forever).
+#![targets("x86_64-linux")]
+
+ghost { from RattleIntegers.Integer use negsuc };
+ghost { from native.List use get_elem?, get_or, set };
+
+pub const LP_BUFFER_SIZE: usize = 12;
+pub const HP_BUFFER_SIZE: usize = 32;
+pub const DR_BUFFER_SIZE: usize = 4;
+pub const MVA_BUFFER_SIZE: usize = 30;
+pub const SQR_LIM_OUT: u16 = 30000;
+
+/// LP filter step (Direct Form II, `LP_BUFFER_SIZE = 12`).
+/// Returns `(new_lp_ptr, new_lp_y_new, new_lp_y_old, lpf_val)`.
+#[inline]
+#[total]
+pub fn lp_step(
+    lp_buf: &mut [i16; 12],
+    lp_ptr: usize,
+    lp_y_new: i16,
+    lp_y_old: i16,
+    val: i16,
+) -> (usize, i16, i16, i16)
+    requires ptr_lt { lp_ptr < 12 }
+    ensures ptr_ok { result.0 ≡ specs.lp_next_ptr lp_ptr × result.0 < 12 }
+    ensures buf_ok { lp_buf.new ≡ set lp_buf.old lp_ptr val }
+    ensures state_ok {
+        let w = specs.lp_w_spec lp_y_old lp_y_new val
+                  (get_or lp_buf.old (specs.lp_half_ptr lp_ptr) (pos 0))
+                  (get_or lp_buf.old lp_ptr (pos 0)) in
+        result.1 ≡ lp_y_old
+        × result.2 ≡ w
+        × result.3 ≡ specs.lp_gain_spec w
+    }
+{
+    let hp: usize = if lp_ptr < 6 { lp_ptr + 6 } else { lp_ptr - 6 };
+    let w: i16 = lp_y_old
+        .wrapping_shl(1)
+        .wrapping_sub(lp_y_new)
+        .wrapping_add(val)
+        .wrapping_sub(lp_buf[hp].wrapping_shl(1))
+        .wrapping_add(lp_buf[lp_ptr]);
+    lp_buf[lp_ptr] = val;
+    let lpf_val: i16 = w.wrapping_shr(5);
+    let next_ptr: usize = if lp_ptr + 1 == 12 { 0 } else { lp_ptr + 1 };
+    (next_ptr, lp_y_old, w, lpf_val)
+}
+
+/// Exact upstream HP gain-down preserving `| 0xF800` for negative `y_h`.
+#[inline]
+#[total]
+pub fn hp_gain_down(y_h: i16) -> i16
+    ensures exact { result ≡ specs.hp_gain_spec y_h }
+    ensures bounded { negsuc 2047 ≤ℤ result × result ≤ℤ pos 16383 }
+{
+    let s: i16 = y_h.wrapping_shr(1);
+    if y_h < 0 {
+        if s < -2048 {
+            let low: i16 = s.rem_euclid(2048);
+            low - 2048
+        } else {
+            s
+        }
+    } else {
+        s
+    }
+}
+
+/// HP filter step (Direct Form II, `HP_BUFFER_SIZE = 32`).
+/// Returns `(new_hp_ptr, new_y_h, hpf_val)`.
+#[inline]
+#[total]
+pub fn hp_step(
+    hp_buf: &mut [i16; 32],
+    hp_ptr: usize,
+    y_h: i16,
+    lpf_val: i16,
+) -> (usize, i16, i16)
+    requires ptr_lt { hp_ptr < 32 }
+    ensures ptr_ok { result.0 ≡ specs.hp_next_ptr hp_ptr × result.0 < 32 }
+    ensures buf_ok { hp_buf.new ≡ set hp_buf.old hp_ptr lpf_val }
+    ensures state_ok {
+        let hp = specs.hp_half_ptr hp_ptr in
+        let prev = specs.hp_prev_ptr hp in
+        let yh_new = specs.hp_yh_spec y_h
+            (get_or hp_buf.old hp_ptr (pos 0))
+            lpf_val
+            (get_or hp_buf.old hp (pos 0))
+            (get_or hp_buf.old prev (pos 0)) in
+        result.1 ≡ yh_new × result.2 ≡ specs.hp_gain_spec yh_new
+    }
+{
+    let hp: usize = if hp_ptr < 16 { hp_ptr + 16 } else { hp_ptr - 16 };
+    let h_prev: usize = if hp == 0 { 31 } else { hp - 1 };
+    let delta: i16 = hp_buf[hp_ptr]
+        .wrapping_shr(5)
+        .wrapping_sub(lpf_val.wrapping_shr(5))
+        .wrapping_add(hp_buf[hp])
+        .wrapping_sub(hp_buf[h_prev]);
+    let new_yh: i16 = y_h.wrapping_add(delta);
+    hp_buf[hp_ptr] = lpf_val;
+    let hpf_val: i16 = hp_gain_down(new_yh);
+    let next_ptr: usize = if hp_ptr + 1 == 32 { 0 } else { hp_ptr + 1 };
+    (next_ptr, new_yh, hpf_val)
+}
+
+/// 5-point derivative filter step (`DR_BUFFER_SIZE = 4`).
+#[inline]
+#[total]
+pub fn deriv_step(dr_buf: &mut [i16; 4], hpf_val: i16) -> i16
+    ensures exact {
+        result ≡ specs.deriv_spec
+            (get_or dr_buf.old 0 (pos 0))
+            (get_or dr_buf.old 2 (pos 0))
+            (get_or dr_buf.old 3 (pos 0))
+            hpf_val
+    }
+    ensures shifted {
+        get_or dr_buf.new 0 (pos 0) ≡ hpf_val
+        × get_or dr_buf.new 1 (pos 0) ≡ get_or dr_buf.old 0 (pos 0)
+        × get_or dr_buf.new 2 (pos 0) ≡ get_or dr_buf.old 1 (pos 0)
+        × get_or dr_buf.new 3 (pos 0) ≡ get_or dr_buf.old 2 (pos 0)
+    }
+{
+    let d0: i16 = dr_buf[0];
+    let d1: i16 = dr_buf[1];
+    let d2: i16 = dr_buf[2];
+    let d3: i16 = dr_buf[3];
+    let w: i16 = d0
+        .wrapping_sub(d2)
+        .wrapping_add(hpf_val.wrapping_sub(d3).wrapping_shl(1))
+        .wrapping_shr(3);
+    dr_buf[3] = d2;
+    dr_buf[2] = d1;
+    dr_buf[1] = d0;
+    dr_buf[0] = hpf_val;
+    w
+}
+
+/// Saturating squaring filter (`SQR_LIM_VAL = 256`, `SQR_LIM_OUT = 30000`).
+#[inline]
+#[total]
+pub fn sqr_step(drf_val: i16) -> u16
+    ensures exact { result ≡ specs.sqr_spec drf_val }
+    ensures bounded { result ≤ 30000 }
+{
+    if drf_val > 256 || drf_val < -256 {
+        30000
+    } else if drf_val == 256 || drf_val == -256 {
+        0
+    } else {
+        let abs_v: u16 = if drf_val < 0 {
+            (-drf_val) as u16
+        } else {
+            drf_val as u16
+        };
+        let sq: u16 = abs_v * abs_v;
+        if sq > 30000 { 30000 } else { sq }
+    }
+}
+
+/// Upstream-exact MVA step (`MVA_BUFFER_SIZE = 30`, `u16` saturating accumulator).
+/// Proves exact `mva_sat_sum` transition, `mva_val <= 2184 <= 32000`, AND exact telescoping
+/// equality `mv_sum' ≡ list_sum mva_buf'` whenever non-saturating (`mv_sum + sqf <= 65535`).
+#[inline]
+#[total]
+pub fn mva_step(
+    mva_buf: &mut [u16; 30],
+    mva_ptr: usize,
+    mv_sum: u16,
+    sqf_val: u16,
+) -> (usize, u16, u16)
+    requires ptr_lt { mva_ptr < 30 }
+    ensures ptr_ok { result.0 ≡ specs.mva_next_ptr mva_ptr × result.0 < 30 }
+    ensures buf_ok { mva_buf.new ≡ set mva_buf.old mva_ptr sqf_val }
+    ensures sum_ok {
+        result.1 ≡ specs.mva_sat_sum mv_sum sqf_val (get_or mva_buf.old mva_ptr 0)
+    }
+    ensures val_ok { result.2 ≡ specs.mva_val_spec result.1 × result.2 ≤ 2184 }
+    ensures telescoping {
+        mv_sum ≡ specs.list_sum mva_buf.old
+        → mv_sum + sqf_val ≤ 65535
+        → result.1 ≡ specs.list_sum mva_buf.new
+    }
+{
+    let s: u16 = if mv_sum < 65535 - sqf_val {
+        mv_sum + sqf_val
+    } else {
+        65535
+    };
+    let old: u16 = mva_buf[mva_ptr];
+    let new_sum: u16 = if s > old { s - old } else { 0 };
+    mva_buf[mva_ptr] = sqf_val;
+    let mva_val: u16 = new_sum / 30;
+    let next_ptr: usize = if mva_ptr + 1 == 30 { 0 } else { mva_ptr + 1 };
+    (next_ptr, new_sum, mva_val)
+}
+
+/// Unconditional zero-drift `u32` telescoping moving-window sum step (`MVA_BUFFER_SIZE = 30`).
+/// Proves `old <= acc`, `acc' <= 30 * 30000 = 900000 < 2^32`, and `acc' ≡ list_sum buf'` forever.
+#[inline]
+#[total]
+pub fn mva_telescoping_step(
+    mva_buf: &mut [u16; 30],
+    mva_ptr: usize,
+    acc: u32,
+    sqf_val: u16,
+) -> (usize, u32)
+    requires ptr_lt { mva_ptr < 30 }
+    requires sqf_ok { sqf_val ≤ 30000 }
+    requires elems_ok { specs.AllLe 30000 mva_buf.old }
+    requires sum_inv { acc ≡ specs.list_sum mva_buf.old }
+    ensures ptr_ok { result.0 ≡ specs.mva_next_ptr mva_ptr × result.0 < 30 }
+    ensures buf_ok { mva_buf.new ≡ set mva_buf.old mva_ptr sqf_val }
+    ensures elems_preserved { specs.AllLe 30000 mva_buf.new }
+    ensures zero_drift { result.1 ≡ specs.list_sum mva_buf.new × result.1 ≤ 900000 }
+{
+    let old: u32 = mva_buf[mva_ptr] as u32;
+    mva_buf[mva_ptr] = sqf_val;
+    let new_acc: u32 = acc - old + (sqf_val as u32);
+    let next_ptr: usize = if mva_ptr + 1 == 30 { 0 } else { mva_ptr + 1 };
+    (next_ptr, new_acc)
+}
+
+/// Coarse-grained block preprocessing kernel operating directly on flat state arrays.
+///
+/// `scalars`: `[lp_ptr, hp_ptr, mva_ptr, lp_y_new, lp_y_old, y_h, mv_sum, lpf, hpf, drf, sqf, mva]`
+/// `out[i]`:  `[lpf_val, hpf_val, drf_val, sqf_val, mva_val]`
+#[total]
+pub fn process_chunk(
+    scalars: &mut [i32; 12],
+    lp_buf: &mut [i16; 12],
+    hp_buf: &mut [i16; 32],
+    dr_buf: &mut [i16; 4],
+    mva_buf: &mut [u16; 30],
+    samples: &[i16],
+    out: &mut [[i32; 5]],
+)
+    requires len_eq { length samples.now ≡ length out.old }
+    requires ptrs_ok {
+        pos 0 ≤ℤ get_or scalars.old 0 (pos 0)
+        × get_or scalars.old 0 (pos 0) <ℤ pos 12
+        × pos 0 ≤ℤ get_or scalars.old 1 (pos 0)
+        × get_or scalars.old 1 (pos 0) <ℤ pos 32
+        × pos 0 ≤ℤ get_or scalars.old 2 (pos 0)
+        × get_or scalars.old 2 (pos 0) <ℤ pos 30
+        × negsuc 32767 ≤ℤ get_or scalars.old 3 (pos 0)
+        × get_or scalars.old 3 (pos 0) ≤ℤ pos 32767
+        × negsuc 32767 ≤ℤ get_or scalars.old 4 (pos 0)
+        × get_or scalars.old 4 (pos 0) ≤ℤ pos 32767
+        × negsuc 32767 ≤ℤ get_or scalars.old 5 (pos 0)
+        × get_or scalars.old 5 (pos 0) ≤ℤ pos 32767
+        × pos 0 ≤ℤ get_or scalars.old 6 (pos 0)
+        × get_or scalars.old 6 (pos 0) ≤ℤ pos 65535
+    }
+    ensures len_kept { length out.new ≡ length samples.now }
+    ensures ptrs_kept {
+        pos 0 ≤ℤ get_or scalars.new 0 (pos 0)
+        × get_or scalars.new 0 (pos 0) <ℤ pos 12
+        × pos 0 ≤ℤ get_or scalars.new 1 (pos 0)
+        × get_or scalars.new 1 (pos 0) <ℤ pos 32
+        × pos 0 ≤ℤ get_or scalars.new 2 (pos 0)
+        × get_or scalars.new 2 (pos 0) <ℤ pos 30
+        × negsuc 32767 ≤ℤ get_or scalars.new 3 (pos 0)
+        × get_or scalars.new 3 (pos 0) ≤ℤ pos 32767
+        × negsuc 32767 ≤ℤ get_or scalars.new 4 (pos 0)
+        × get_or scalars.new 4 (pos 0) ≤ℤ pos 32767
+        × negsuc 32767 ≤ℤ get_or scalars.new 5 (pos 0)
+        × get_or scalars.new 5 (pos 0) ≤ℤ pos 32767
+        × pos 0 ≤ℤ get_or scalars.new 6 (pos 0)
+        × get_or scalars.new 6 (pos 0) ≤ℤ pos 65535
+    }
+{
+    let mut lp_ptr: usize = scalars[0] as usize;
+    let mut hp_ptr: usize = scalars[1] as usize;
+    let mut mva_ptr: usize = scalars[2] as usize;
+    let mut lp_y_new: i16 = scalars[3] as i16;
+    let mut lp_y_old: i16 = scalars[4] as i16;
+    let mut y_h: i16 = scalars[5] as i16;
+    let mut mv_sum: u16 = scalars[6] as u16;
+    let mut lpf_out: i32 = scalars[7];
+    let mut hpf_out: i32 = scalars[8];
+    let mut drf_out: i32 = scalars[9];
+    let mut sqf_out: i32 = scalars[10];
+    let mut mva_out: i32 = scalars[11];
+
+    let n: usize = samples.len();
+    let mut i: usize = 0;
+    while i < n {
+        let s: i16 = samples[i];
+        let (nlp, nyn, nyo, lpf) = lp_step(lp_buf, lp_ptr, lp_y_new, lp_y_old, s);
+        lp_ptr = nlp;
+        lp_y_new = nyn;
+        lp_y_old = nyo;
+
+        let (nhp, nyh, hpf) = hp_step(hp_buf, hp_ptr, y_h, lpf);
+        hp_ptr = nhp;
+        y_h = nyh;
+
+        let drf = deriv_step(dr_buf, hpf);
+        let sqf = sqr_step(drf);
+
+        let (nmva, nsum, mva) = mva_step(mva_buf, mva_ptr, mv_sum, sqf);
+        mva_ptr = nmva;
+        mv_sum = nsum;
+
+        lpf_out = lpf as i32;
+        hpf_out = hpf as i32;
+        drf_out = drf as i32;
+        sqf_out = sqf as i32;
+        mva_out = mva as i32;
+
+        out[i] = [lpf_out, hpf_out, drf_out, sqf_out, mva_out];
+        i += 1;
+    }
+
+    *scalars = [
+        lp_ptr as i32,
+        hp_ptr as i32,
+        mva_ptr as i32,
+        lp_y_new as i32,
+        lp_y_old as i32,
+        y_h as i32,
+        mv_sum as i32,
+        lpf_out,
+        hpf_out,
+        drf_out,
+        sqf_out,
+        mva_out,
+    ];
+}
+
+/// Typed coarse-grained block preprocessing kernel (zero casts across FFI).
+///
+/// `ptrs`:    `[lp_ptr, hp_ptr, mva_ptr]`
+/// `st_i16`:  `[lp_y_new, lp_y_old, y_h, lpf_val, hpf_val, drf_val]`
+/// `st_u16`:  `[mv_sum, sqf_val, mva_val]`
+/// `out_i16`: `[lpf_val, hpf_val, drf_val]` per sample
+/// `out_u16`: `[sqf_val, mva_val]` per sample
+#[total]
+pub fn process_chunk_typed(
+    ptrs: &mut [usize; 3],
+    st_i16: &mut [i16; 6],
+    st_u16: &mut [u16; 3],
+    lp_buf: &mut [i16; 12],
+    hp_buf: &mut [i16; 32],
+    dr_buf: &mut [i16; 4],
+    mva_buf: &mut [u16; 30],
+    samples: &[i16],
+    out_i16: &mut [[i16; 3]],
+    out_u16: &mut [[u16; 2]],
+)
+    requires len_eq {
+        length samples.now ≡ length out_i16.old × length samples.now ≡ length out_u16.old
+    }
+    requires ptrs_ok {
+        get_or ptrs.old 0 0 < 12 × get_or ptrs.old 1 0 < 32 × get_or ptrs.old 2 0 < 30
+    }
+    ensures len_kept {
+        length out_i16.new ≡ length samples.now × length out_u16.new ≡ length samples.now
+    }
+    ensures ptrs_kept {
+        get_or ptrs.new 0 0 < 12 × get_or ptrs.new 1 0 < 32 × get_or ptrs.new 2 0 < 30
+    }
+{
+    let mut lp_ptr: usize = ptrs[0];
+    let mut hp_ptr: usize = ptrs[1];
+    let mut mva_ptr: usize = ptrs[2];
+    let mut lp_y_new: i16 = st_i16[0];
+    let mut lp_y_old: i16 = st_i16[1];
+    let mut y_h: i16 = st_i16[2];
+    let mut lpf_val: i16 = st_i16[3];
+    let mut hpf_val: i16 = st_i16[4];
+    let mut drf_val: i16 = st_i16[5];
+    let mut mv_sum: u16 = st_u16[0];
+    let mut sqf_val: u16 = st_u16[1];
+    let mut mva_val: u16 = st_u16[2];
+
+    let n: usize = samples.len();
+    let mut i: usize = 0;
+    while i < n {
+        let s: i16 = samples[i];
+        let (nlp, nyn, nyo, lpf) = lp_step(lp_buf, lp_ptr, lp_y_new, lp_y_old, s);
+        lp_ptr = nlp;
+        lp_y_new = nyn;
+        lp_y_old = nyo;
+        lpf_val = lpf;
+
+        let (nhp, nyh, hpf) = hp_step(hp_buf, hp_ptr, y_h, lpf_val);
+        hp_ptr = nhp;
+        y_h = nyh;
+        hpf_val = hpf;
+
+        drf_val = deriv_step(dr_buf, hpf_val);
+        sqf_val = sqr_step(drf_val);
+
+        let (nmva, nsum, mva) = mva_step(mva_buf, mva_ptr, mv_sum, sqf_val);
+        mva_ptr = nmva;
+        mv_sum = nsum;
+        mva_val = mva;
+
+        out_i16[i] = [lpf_val, hpf_val, drf_val];
+        out_u16[i] = [sqf_val, mva_val];
+        i += 1;
+    }
+
+    *ptrs = [lp_ptr, hp_ptr, mva_ptr];
+    *st_i16 = [lp_y_new, lp_y_old, y_h, lpf_val, hpf_val, drf_val];
+    *st_u16 = [mv_sum, sqf_val, mva_val];
+}
+
+#[test]
+fn impulse_step_check() {
+    let mut scalars = [0i32; 12];
+    let mut lp_buf = [0i16; 12];
+    let mut hp_buf = [0i16; 32];
+    let mut dr_buf = [0i16; 4];
+    let mut mva_buf = [0u16; 30];
+    let samples = [1024i16, 0, 0, 0, 0, 0, 0, 0];
+    let mut out = [[0i32; 5]; 8];
+    process_chunk(
+        &mut scalars,
+        &mut lp_buf,
+        &mut hp_buf,
+        &mut dr_buf,
+        &mut mva_buf,
+        &samples,
+        &mut out,
+    );
+    assert_eq!(out[0][0], 32);
+    assert_eq!(out[1][0], 64);
+    assert_eq!(out[2][0], 96);
+    assert_eq!(out[5][0], 192);
+}
+
+#[test]
+fn sqr_and_hp_gain_edge_cases() {
+    assert_eq!(sqr_step(256), 0);
+    assert_eq!(sqr_step(-256), 0);
+    assert_eq!(sqr_step(257), 30000);
+    assert_eq!(sqr_step(-257), 30000);
+    assert_eq!(sqr_step(-173), 29929);
+    assert_eq!(sqr_step(174), 30000);
+    assert_eq!(hp_gain_down(-5000), -452);
+    assert_eq!(hp_gain_down(-10), -5);
+    assert_eq!(hp_gain_down(100), 50);
+}

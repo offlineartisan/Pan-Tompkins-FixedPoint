@@ -1,0 +1,211 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
+from Rattle.core.specs.Lemmas.Numbers.Integers.Signed use signed
+from Rattle.pt_opt_pipeline.crate.needs use
+    detector_tile_opt-loop-pos-preserved-goal,
+    div30_fast-returns-clause-exact-goal,
+    mva_bitmask_step-returns-clause-sum_ok-goal,
+    mva_bitmask_step-returns-clause-telescoping-goal,
+    mva_bitmask_step-returns-clause-w_ok-goal
+from Rattle.pt_opt_pipeline.specs use mva32_window, ring_window
+from Rattle.pt_preproc.specs use list_sum, mva_sat_sum
+from RattleGenerated.Prelude use Some
+from native.Bits use bit_and-le_right, bit_and-two-pow-sub-one
+from native.List use drop, get_elem?, get_elem?-eq-get_or, get_or, get_or-set-ne, get_or-set_same, length, set
+from native.Nat use add-mul-mod_self_left, mod-eq_of_lt
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌, ◌≢◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Bitmask modular identities (Pattern 3, cap = 16 and cap = 32)
+
+pub bitand_15_eq_mod : (n : ℕ) → bit_and n 15 ≡ n % 16
+bitand_15_eq_mod n = bit_and-two-pow-sub-one 4 n
+
+pub bitand_15_lt : (n : ℕ) → bit_and n 15 < 16
+bitand_15_lt n = omega (bit_and-le_right n 15)
+
+pub bitand_31_eq_mod : (n : ℕ) → bit_and n 31 ≡ n % 32
+bitand_31_eq_mod n = bit_and-two-pow-sub-one 5 n
+
+pub bitand_31_lt : (n : ℕ) → bit_and n 31 < 32
+bitand_31_lt n = omega (bit_and-le_right n 31)
+
+-- ---- Exact Pattern 5 telescoping ring-window lemmas (cap = 32, window = 30)
+
+pub list_sum_append : (xs ys : List ℕ) → list_sum (xs ++ ys) ≡ list_sum xs + list_sum ys
+list_sum_append [] ys = omega
+list_sum_append (x ∷ xs) ys = omega (list_sum_append xs ys)
+
+mod_add_cap : (a cap : ℕ) → a < cap → (a + cap) % cap ≡ a
+mod_add_cap a cap h =
+    let eq : a + cap ≡ a + cap * 1 = omega in
+    ap (λ x. x % cap) eq ∙ add-mul-mod_self_left a cap 1 ∙ mod-eq_of_lt h
+
+next_write_newest : (cap write : ℕ) → write < cap → ((write + 1) % cap + cap - 1) % cap ≡ write
+next_write_newest cap write hw =
+    let cases : (write + 1 < cap) ⊎ (write + 1 ≡ cap) = omega in
+    elim cases [
+      | inl lt ↦
+          let w1 : (write + 1) % cap ≡ write + 1 = mod-eq_of_lt lt in
+          let simpl : write + 1 + cap - 1 ≡ write + cap = omega in
+          ap (λ x. (x + cap - 1) % cap) w1 ∙ ap (λ x. x % cap) simpl ∙ mod_add_cap write cap hw
+      | inr eq ↦
+          let eq' : write + 1 ≡ 0 + cap * 1 = omega in
+          let w1 : (write + 1) % cap ≡ 0 =
+              ap (λ x. x % cap) eq' ∙ add-mul-mod_self_left 0 cap 1 ∙ mod-eq_of_lt omega in
+          let simpl : 0 + cap - 1 ≡ write = omega in
+          ap (λ x. (x + cap - 1) % cap) w1 ∙ ap (λ x. x % cap) simpl ∙ mod-eq_of_lt hw
+    ]
+
+next_write_older : (cap write k : ℕ)
+    → write < cap
+    → suc k < cap
+    → ((write + 1) % cap + cap - suc (suc k)) % cap ≡ (write + cap - suc k) % cap
+next_write_older cap write k hw hk =
+    let cases : (write + 1 < cap) ⊎ (write + 1 ≡ cap) = omega in
+    elim cases [
+      | inl lt ↦
+          let w1 : (write + 1) % cap ≡ write + 1 = mod-eq_of_lt lt in
+          let simpl : write + 1 + cap - suc (suc k) ≡ write + cap - suc k = omega in
+          ap (λ x. (x + cap - suc (suc k)) % cap) w1 ∙ ap (λ x. x % cap) simpl
+      | inr eq ↦
+          let eq' : write + 1 ≡ 0 + cap * 1 = omega in
+          let w1 : (write + 1) % cap ≡ 0 =
+              ap (λ x. x % cap) eq' ∙ add-mul-mod_self_left 0 cap 1 ∙ mod-eq_of_lt omega in
+          let kcases : (suc (suc k) < cap) ⊎ (suc (suc k) ≡ cap) = omega in
+          elim kcases [
+            | inl klt ↦
+                let lhs_s : 0 + cap - suc (suc k) ≡ write - suc k = omega in
+                let rhs_s : write + cap - suc k ≡ (write - suc k) + cap = omega in
+                ap (λ x. (x + cap - suc (suc k)) % cap) w1
+                ∙ ap (λ x. x % cap) lhs_s
+                ∙ mod-eq_of_lt omega
+                ∙ sym (ap (λ x. x % cap) rhs_s ∙ mod_add_cap (write - suc k) cap omega)
+            | inr keq ↦
+                let lhs_s : 0 + cap - suc (suc k) ≡ 0 = omega in
+                let rhs_s : write + cap - suc k ≡ 0 + cap * 1 = omega in
+                ap (λ x. (x + cap - suc (suc k)) % cap) w1
+                ∙ ap (λ x. x % cap) lhs_s
+                ∙ sym (ap (λ x. x % cap) rhs_s ∙ add-mul-mod_self_left 0 cap 1)
+          ]
+    ]
+
+older_idx_ne_write : (cap write k : ℕ)
+    → write < cap
+    → suc k < cap
+    → (write + cap - suc k) % cap ≢ write
+older_idx_ne_write cap write k hw hk heq =
+    let cases : (suc k ≤ write) ⊎ (write < suc k) = omega in
+    elim cases [
+      | inl le ↦
+          let split : write + cap - suc k ≡ (write - suc k) + cap = omega in
+          let m = ap (λ x. x % cap) split ∙ mod_add_cap (write - suc k) cap omega in
+          absurd (omega only (sym m ∙ heq, le))
+      | inr lt ↦
+          let m : (write + cap - suc k) % cap ≡ write + cap - suc k = mod-eq_of_lt omega in
+          absurd (omega only (sym m ∙ heq, lt, hw, hk))
+    ]
+
+ring_window_step_suc : (buf : List ℕ) (cap write sq k : ℕ)
+    → length buf ≡ cap
+    → write < cap
+    → k < cap
+    → ring_window (set buf write sq) cap ((write + 1) % cap) (suc k)
+      ≡ ring_window buf cap write k ++ [ sq ]
+ring_window_step_suc buf cap write sq zero hlen hw hk =
+    let w_lt_len : write < length buf = subst (λ m. write < m) (sym hlen) hw in
+    let idx_eq = next_write_newest cap write hw in
+    let head_eq : get_or (set buf write sq) (((write + 1) % cap + cap - 1) % cap) 0 ≡ sq =
+        ap (λ j. get_or (set buf write sq) j 0) idx_eq
+        ∙ get_or-set_same buf write sq 0 w_lt_len in
+    ap (λ x. [ x ]) head_eq
+ring_window_step_suc buf cap write sq (suc k) hlen hw hk =
+    let idx_eq = next_write_older cap write k hw hk in
+    let neq = older_idx_ne_write cap write k hw hk in
+    let head_eq :
+        get_or (set buf write sq) (((write + 1) % cap + cap - suc (suc k)) % cap) 0
+        ≡ get_or buf ((write + cap - suc k) % cap) 0 =
+        ap (λ j. get_or (set buf write sq) j 0) idx_eq
+        ∙ get_or-set-ne buf write ((write + cap - suc k) % cap) sq 0 (λ e. neq (sym e)) in
+    let ih = ring_window_step_suc buf cap write sq k hlen hw omega in
+    ap (λ x. x ∷ ring_window (set buf write sq) cap ((write + 1) % cap) (suc k)) head_eq
+    ∙ ap (λ l. get_or buf ((write + cap - suc k) % cap) 0 ∷ l) ih
+
+pub mva32_telescoping : (buf : List ℕ) (w mv_sum sqf : ℕ)
+    → length buf ≡ 32
+    → w < 32
+    → mv_sum ≡ list_sum (mva32_window buf w)
+    → mv_sum + sqf ≤ 65535
+    → mva_sat_sum mv_sum sqf (get_or buf ((w + 32 - 30) % 32) 0)
+      ≡ list_sum (mva32_window (set buf w sqf) ((w + 1) % 32))
+mva32_telescoping buf w mv_sum sqf hlen hw hsum hnosat =
+    let shift : ring_window (set buf w sqf) 32 ((w + 1) % 32) 30
+                ≡ ring_window buf 32 w 29 ++ [ sqf ] =
+        ring_window_step_suc buf 32 w sqf 29 hlen hw omega in
+    let sum_new : list_sum (mva32_window (set buf w sqf) ((w + 1) % 32))
+                  ≡ list_sum (ring_window buf 32 w 29) + sqf =
+        let s0 = ap list_sum shift ∙ list_sum_append (ring_window buf 32 w 29) [ sqf ] in
+        omega only s0 in
+    let ht : list_sum (mva32_window buf w)
+             ≡ get_or buf ((w + 32 - 30) % 32) 0 + list_sum (ring_window buf 32 w 29) = refl in
+    omega only (hsum, hnosat, ht, sum_new)
+
+-- Exact reciprocal-shift division theorem: for all x <= 65535, (x * 34953) / 2^20 == x / 30.
+pub div30_recip_exact : (x : ℕ) → x ≤ 65535 → (x * 34953) / 1048576 ≡ x / 30
+div30_recip_exact x hx = omega
+
+pub ruleset default_tactic = (auto, with_elements, with_lists, signed, bitand_15_lt, bitand_31_lt)
+
+pub div30_fast-returns-clause-exact {𝓁} : div30_fast-returns-clause-exact-goal {𝓁}
+div30_fast-returns-clause-exact known =
+    let h = div30_recip_exact known.args.x omega in
+    omega only (h, known.ranges.x)
+
+pub mva_bitmask_step-returns-clause-w_ok {𝓁} : mva_bitmask_step-returns-clause-w_ok-goal {𝓁}
+mva_bitmask_step-returns-clause-w_ok known =
+    let hmod = bitand_31_eq_mod (known.args.mva_w + 1) in
+    let hlt = bitand_31_lt (known.args.mva_w + 1) in
+    (grind_qf only (known.next_w.is, hmod), grind_qf only (known.next_w.is, hlt))
+
+pub mva_bitmask_step-returns-clause-sum_ok {𝓁} : mva_bitmask_step-returns-clause-sum_ok-goal {𝓁}
+mva_bitmask_step-returns-clause-sum_ok known =
+    let hidx_mod : known.old_idx.result ≡ (known.args.mva_w + 32 - 30) % 32 =
+        let heq : known.args.mva_w + 2 ≡ known.args.mva_w + 32 - 30 = omega in
+        known.old_idx.is ∙ bitand_31_eq_mod (known.args.mva_w + 2) ∙ ap (λ a. a % 32) heq in
+    let hidx_lt : known.old_idx.result < length known.args.mva_ring.old =
+        omega only (known.old_idx.is, bitand_31_lt (known.args.mva_w + 2), known.ranges.mva_ring-length) in
+    let hold : known.element-mva_ring.value ≡ get_or known.args.mva_ring.old ((known.args.mva_w + 32 - 30) % 32) 0 =
+        let eq_some = sym known.element-mva_ring.is ∙ get_elem?-eq-get_or known.args.mva_ring.old 0 hidx_lt in
+        grind_qf only (eq_some, hidx_mod) in
+    grind only (hold, known.if-mv_sum-sqf_val.branch, known.if-s-old.branch, known.ranges.mv_sum, known.ranges.sqf_val)
+
+pub mva_bitmask_step-returns-clause-telescoping {𝓁} : mva_bitmask_step-returns-clause-telescoping-goal {𝓁}
+mva_bitmask_step-returns-clause-telescoping known hsum hnosat =
+    let hmod_w : known.next_w.result ≡ (known.args.mva_w + 1) % 32 =
+        known.next_w.is ∙ bitand_31_eq_mod (known.args.mva_w + 1) in
+    let hidx_mod : known.old_idx.result ≡ (known.args.mva_w + 32 - 30) % 32 =
+        let heq : known.args.mva_w + 2 ≡ known.args.mva_w + 32 - 30 = omega in
+        known.old_idx.is ∙ bitand_31_eq_mod (known.args.mva_w + 2) ∙ ap (λ a. a % 32) heq in
+    let hidx_lt : known.old_idx.result < length known.args.mva_ring.old =
+        omega only (known.old_idx.is, bitand_31_lt (known.args.mva_w + 2), known.ranges.mva_ring-length) in
+    let hold : known.element-mva_ring.value ≡ get_or known.args.mva_ring.old ((known.args.mva_w + 32 - 30) % 32) 0 =
+        let eq_some = sym known.element-mva_ring.is ∙ get_elem?-eq-get_or known.args.mva_ring.old 0 hidx_lt in
+        grind_qf only (eq_some, hidx_mod) in
+    let hsat : known.if-s-old.new_sum ≡ mva_sat_sum known.args.mv_sum known.args.sqf_val (get_or known.args.mva_ring.old ((known.args.mva_w + 32 - 30) % 32) 0) =
+        grind only (hold, known.if-mv_sum-sqf_val.branch, known.if-s-old.branch, known.ranges.mv_sum, known.ranges.sqf_val) in
+    let htel = mva32_telescoping known.args.mva_ring.old known.args.mva_w known.args.mv_sum known.args.sqf_val
+        known.ranges.mva_ring-length known.requires.w_lt hsum hnosat in
+    grind_qf only (hsat, htel, known.end-mva_ring, hmod_w)
+
+pub detector_tile_opt-loop-pos-preserved {𝓁} : detector_tile_opt-loop-pos-preserved-goal {𝓁}
+detector_tile_opt-loop-pos-preserved known =
+    elim known.if-fast_cap-gt0.branch [
+      | inl way ↦
+          grind (with_elements, way.rr_ptrs-is, way.out-is, way.step-is, known.pos.is, known.loop-pos.invariant, known.ranges-if-fast_cap-gt0.out-length)
+      | inr way ↦
+          grind (with_elements, way.rr_ptrs-is, way.out-is, way.step-is, known.pos.is, known.loop-pos.invariant, known.ranges-if-fast_cap-gt0.out-length)
+    ]

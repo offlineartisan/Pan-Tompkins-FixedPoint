@@ -1,0 +1,38 @@
+-- Exact fixed-point specifications for Pan-Tompkins peak detection, adaptive thresholds,
+-- RR averaging, T-wave discrimination, and search-back state machine.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Numbers.Int use shifted_right, wrapped
+from RattleGenerated.Prelude use Bool, cond, eqb, ltb, pos, ℤ, ◌+ℤ◌, ◌-ℤ◌, ◌<ℤ◌, ◌≤ℤ◌
+from RattleIntegers.Integer use ltb_ℤ, neg_ℤ, ◌*ℤ◌, ◌/ℤ◌
+
+-- ---- Peak detector specifications
+
+abbrev pub abs_i16_wrap : ℤ → ℤ
+abs_i16_wrap x = cond (ltb_ℤ x (pos 0)) (wrapped 16 (neg_ℤ x)) x
+
+abbrev pub peak_i_val : ℕ → ℕ → ℕ → ℕ
+peak_i_val mva prev prev_prev =
+    cond (ltb prev mva) 0 (cond (ltb prev_prev prev) prev 0)
+
+-- ---- Threshold update specifications (Eq. 12-21, exact C int32 promotion)
+
+abbrev pub th_i1_formula : ℕ → ℕ → ℤ
+th_i1_formula spki npki = pos npki +ℤ shifted_right (pos spki -ℤ pos npki) 2
+
+abbrev pub th_f1_formula : ℤ → ℤ → ℤ
+th_f1_formula spkf npkf = npkf +ℤ shifted_right (spkf -ℤ npkf) 2
+
+-- ---- RR ring index & limit specifications
+
+abbrev pub rr_next_ptr : ℕ → ℕ
+rr_next_ptr p = cond (eqb (p + 1) 8) 0 (p + 1)
+
+abbrev pub rr_low_spec : ℤ → ℤ
+rr_low_spec rrm = rrm -ℤ ((rrm +ℤ rrm) /ℤ pos 25)
+
+abbrev pub rr_high_spec : ℤ → ℤ
+rr_high_spec rrm = rrm +ℤ ((rrm +ℤ rrm +ℤ rrm +ℤ rrm) /ℤ pos 25)
+
+abbrev pub rr_missed_spec : ℤ → ℤ
+rr_missed_spec rm = rm +ℤ ((rm *ℤ pos 33) /ℤ pos 50)

@@ -1,0 +1,190 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.pt_opt_pipeline.crate.given use
+    deriv_sqr_tile_simd-given, detector_tile_opt-given, hp_tile_opt-given, lp_tile_opt-given,
+    mva_tile_opt-given, pack_fast_segment-given, process_block_opt-given,
+    process_detector_opt-given, process_preproc_opt-given, scan_mva_until_peak-given,
+    scan_signed_peaks-given
+from RattleGenerated.Prelude use ◌≡◌
+from native.List use get_or, length
+
+abbrev pub lp_tile_opt {𝓁} : lp_tile_opt-given {𝓁, _}
+lp_tile_opt = record {
+  loop-i = λ now.
+    now.i ≤ now.pro
+    × length now.lpf_out.old ≡ now.n
+    × now.lp_w < 16;
+  loop-i-measure = λ now. now.pro - now.i;
+  loop-j = λ now.
+    now.pro ≤ now.j
+    × now.j ≤ now.n
+    × length now.lpf_out.old ≡ now.n;
+  loop-j-measure = λ now. now.n - now.j;
+  loop-j-2 = λ now.
+    now.pro ≤ now.j
+    × now.j ≤ now.n
+    × length now.lpf_out.old ≡ now.n;
+  loop-j-2-measure = λ now. now.n - now.j;
+  loop-i-2 = λ now.
+    now.pro ≤ now.i
+    × now.i ≤ now.n
+    × length now.lpf_out.old ≡ now.n
+    × now.lp_w < 16;
+  loop-i-2-measure = λ now. now.n - now.i;
+  loop-k = λ now.
+    now.k ≤ now.n
+    × now.lp_w < 16;
+  loop-k-measure = λ now. now.n - now.k;
+}
+
+abbrev pub hp_tile_opt {𝓁} : hp_tile_opt-given {𝓁, _}
+hp_tile_opt = record {
+  loop-i = λ now.
+    now.i ≤ now.pro
+    × length now.hpf_out.old ≡ now.n
+    × now.hp_w < 32;
+  loop-i-measure = λ now. now.pro - now.i;
+  loop-j = λ now.
+    now.pro ≤ now.j
+    × now.j ≤ now.n
+    × length now.hpf_out.old ≡ now.n;
+  loop-j-measure = λ now. now.n - now.j;
+  loop-j-2 = λ now.
+    now.pro ≤ now.j
+    × now.j ≤ now.n
+    × length now.hpf_out.old ≡ now.n;
+  loop-j-2-measure = λ now. now.n - now.j;
+  loop-i-2 = λ now.
+    now.pro ≤ now.i
+    × now.i ≤ now.n
+    × length now.hpf_out.old ≡ now.n
+    × now.hp_w < 32;
+  loop-i-2-measure = λ now. now.n - now.i;
+  loop-k = λ now.
+    now.k ≤ now.n
+    × now.hp_w < 32;
+  loop-k-measure = λ now. now.n - now.k;
+}
+
+abbrev pub deriv_sqr_tile_simd {𝓁} : deriv_sqr_tile_simd-given {𝓁, _}
+deriv_sqr_tile_simd = record {
+  loop-i = λ now.
+    now.i ≤ now.pro
+    × length now.drf_out.old ≡ now.n
+    × length now.sqf_out.old ≡ now.n;
+  loop-i-measure = λ now. now.pro - now.i;
+  loop-i-2 = λ now.
+    now.pro ≤ now.i
+    × now.i ≤ now.n
+    × length now.drf_out.old ≡ now.n
+    × length now.sqf_out.old ≡ now.n;
+  loop-i-2-measure = λ now. now.n - now.i;
+  loop-i-3 = λ now.
+    now.pro ≤ now.i
+    × now.i ≤ now.n
+    × length now.drf_out.old ≡ now.n
+    × length now.sqf_out.old ≡ now.n;
+  loop-i-3-measure = λ now. now.n - now.i;
+}
+
+abbrev pub mva_tile_opt {𝓁} : mva_tile_opt-given {𝓁, _}
+mva_tile_opt = record {
+  loop-i = λ now.
+    now.i ≤ now.pro
+    × length now.mva_out.old ≡ now.n
+    × now.mva_w < 32;
+  loop-i-measure = λ now. now.pro - now.i;
+  loop-c = λ now.
+    now.c ≤ 30;
+  loop-c-measure = λ now. 30 - now.c;
+  loop-i-then-exact_fast = λ now.
+    now.pro ≤ now.i
+    × now.i ≤ now.n
+    × length now.mva_out.old ≡ now.n
+    × now.mva_w < 32;
+  loop-i-then-exact_fast-measure = λ now. now.n - now.i;
+  loop-i-else-exact_fast = λ now.
+    now.pro ≤ now.i
+    × now.i ≤ now.n
+    × length now.mva_out.old ≡ now.n
+    × now.mva_w < 32;
+  loop-i-else-exact_fast-measure = λ now. now.n - now.i;
+  loop-k = λ now.
+    now.k ≤ now.n
+    × now.mva_w < 32;
+  loop-k-measure = λ now. now.n - now.k;
+}
+
+abbrev pub scan_mva_until_peak {𝓁} : scan_mva_until_peak-given {𝓁, _}
+scan_mva_until_peak = record {
+  loop-i = λ now. now.i ≤ now.n;
+  loop-i-measure = λ now. now.n - now.i;
+}
+
+abbrev pub scan_signed_peaks {𝓁} : scan_signed_peaks-given {𝓁, _}
+scan_signed_peaks = record {
+  loop-i = λ now. now.i ≤ now.pro;
+  loop-i-measure = λ now. now.pro - now.i;
+  loop-i-then-i-n = λ now. now.pro ≤ now.i × now.i ≤ now.n;
+  loop-i-then-i-n-measure = λ now. now.n - now.i;
+  loop-i-2 = λ now. now.pro ≤ now.i × now.i ≤ now.n;
+  loop-i-2-measure = λ now. now.n - now.i;
+}
+
+abbrev pub pack_fast_segment {𝓁} : pack_fast_segment-given {𝓁, _}
+pack_fast_segment = record {
+  loop-i = λ now.
+    now.i ≤ now.n
+    × length now.out.old ≡ now.n;
+  loop-i-measure = λ now. now.n - now.i;
+}
+
+abbrev pub detector_tile_opt {𝓁} : detector_tile_opt-given {𝓁, _}
+detector_tile_opt = record {
+  loop-pos = λ now.
+    now.pos ≤ now.m
+    × length now.out.old ≡ now.m
+    × get_or now.rr_ptrs.old 0 0 < 8
+    × get_or now.rr_ptrs.old 1 0 < 8;
+  loop-pos-measure = λ now. now.m - now.pos;
+}
+
+abbrev pub process_block_opt {𝓁} : process_block_opt-given {𝓁, _}
+process_block_opt = record {
+  loop-base = λ now.
+    now.base ≤ now.n_total
+    × length now.out.old ≡ now.n_total
+    × now.lp_w < 16
+    × now.hp_w < 32
+    × now.mva_w < 32
+    × get_or now.rr_ptrs 0 0 < 8
+    × get_or now.rr_ptrs 1 0 < 8;
+  loop-base-measure = λ now. now.n_total - now.base;
+}
+
+abbrev pub process_preproc_opt {𝓁} : process_preproc_opt-given {𝓁, _}
+process_preproc_opt = record {
+  loop-base = λ now.
+    now.base ≤ now.n_total
+    × length now.lpf_out.old ≡ now.n_total
+    × length now.hpf_out.old ≡ now.n_total
+    × length now.drf_out.old ≡ now.n_total
+    × length now.sqf_out.old ≡ now.n_total
+    × length now.mva_out.old ≡ now.n_total
+    × now.lp_w < 16
+    × now.hp_w < 32
+    × now.mva_w < 32;
+  loop-base-measure = λ now. now.n_total - now.base;
+}
+
+abbrev pub process_detector_opt {𝓁} : process_detector_opt-given {𝓁, _}
+process_detector_opt = record {
+  loop-base = λ now.
+    now.base ≤ now.n_total
+    × length now.out.old ≡ now.n_total
+    × get_or now.rr_ptrs.old 0 0 < 8
+    × get_or now.rr_ptrs.old 1 0 < 8;
+  loop-base-measure = λ now. now.n_total - now.base;
+}

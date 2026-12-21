@@ -1,0 +1,12 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "pt_preproc",
+    visibility = ["//pan_tompkins:__subpackages__"],
+    deps = ["@rattle//library/std"],
+)
+
+rattle_test(
+    name = "pt_preproc_test",
+    crate = ":pt_preproc",
+)

@@ -1,0 +1,100 @@
+{
+  "algorithm": "pan_tompkins",
+  "cpu": "AMD Ryzen 9 7900X3D 12-Core Processor",
+  "logical_cpu": 0,
+  "rounds": 15,
+  "iters_per_round": 15,
+  "seed": 42,
+  "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+  "git_head": "14de1df4f05202a6ff4996af5f0cdbc3d378bc7e",
+  "library_sha256": "3ec4a645e844ea9c093beb61d24fbc065fc2b7546189df0151d1c63e64576ed2",
+  "orig_preproc_sha256": "41d414d3bcde0393467a74e626f2092052d14ea6615715b44e8f5c66f674fc92",
+  "orig_detector_sha256": "e464cfbc35bca5ac95b3ce0c8699d6a08975c2049075adcfe1c85da1e1368b80",
+  "verified_oracle_bytes": 6791232,
+  "summary": {
+    "preproc": {
+      "gedk-rust-orig": {
+        "median_ns_per_sample": 5.2845,
+        "min_ns_per_sample": 5.2493,
+        "p99_block_us": 539.26
+      },
+      "gedk-rattle-opt": {
+        "median_ns_per_sample": 2.0875,
+        "min_ns_per_sample": 2.0681,
+        "p99_block_us": 285.71
+      },
+      "gedk-rust-backport": {
+        "median_ns_per_sample": 1.8255,
+        "min_ns_per_sample": 1.8138,
+        "p99_block_us": 255.24
+      },
+      "rattle_speedup_vs_orig": 2.531,
+      "backport_speedup_vs_orig": 2.895,
+      "rattle_vs_backport": 0.874,
+      "backport_capture_pct": 108.2
+    },
+    "detector": {
+      "gedk-rust-orig": {
+        "median_ns_per_sample": 4.7246,
+        "min_ns_per_sample": 4.5911,
+        "p99_block_us": 485.29
+      },
+      "gedk-rattle-opt": {
+        "median_ns_per_sample": 2.866,
+        "min_ns_per_sample": 2.8146,
+        "p99_block_us": 295.88
+      },
+      "gedk-rust-backport": {
+        "median_ns_per_sample": 2.7271,
+        "min_ns_per_sample": 2.6412,
+        "p99_block_us": 288.16
+      },
+      "rattle_speedup_vs_orig": 1.648,
+      "backport_speedup_vs_orig": 1.732,
+      "rattle_vs_backport": 0.952,
+      "backport_capture_pct": 107.5
+    },
+    "e2e_qrs_100k": {
+      "gedk-rust-orig": {
+        "median_ns_per_sample": 10.0276,
+        "min_ns_per_sample": 9.9929,
+        "p99_block_us": 1021.47
+      },
+      "gedk-rattle-opt": {
+        "median_ns_per_sample": 4.8589,
+        "min_ns_per_sample": 4.8406,
+        "p99_block_us": 497.87
+      },
+      "gedk-rust-backport": {
+        "median_ns_per_sample": 4.4384,
+        "min_ns_per_sample": 4.3811,
+        "p99_block_us": 458.77
+      },
+      "rattle_speedup_vs_orig": 2.064,
+      "backport_speedup_vs_orig": 2.259,
+      "rattle_vs_backport": 0.913,
+      "backport_capture_pct": 108.1
+    },
+    "e2e_ecg_real": {
+      "gedk-rust-orig": {
+        "median_ns_per_sample": 10.1268,
+        "min_ns_per_sample": 10.0729,
+        "p99_block_us": 146.46
+      },
+      "gedk-rattle-opt": {
+        "median_ns_per_sample": 5.2501,
+        "min_ns_per_sample": 5.1589,
+        "p99_block_us": 76.37
+      },
+      "gedk-rust-backport": {
+        "median_ns_per_sample": 4.6142,
+        "min_ns_per_sample": 4.5301,
+        "p99_block_us": 68.09
+      },
+      "rattle_speedup_vs_orig": 1.929,
+      "backport_speedup_vs_orig": 2.195,
+      "rattle_vs_backport": 0.879,
+      "backport_capture_pct": 113.0
+    }
+  }
+}

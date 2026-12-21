@@ -1,0 +1,95 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
+from Rattle.core.specs.Lemmas.Numbers.Integers.Signed use signed
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, same_or_not
+from Rattle.pt_preproc.crate.needs use
+    mva_telescoping_step-overflow_add-new_acc-goal,
+    mva_telescoping_step-returns-clause-zero_drift-goal
+from Rattle.pt_preproc.specs use AllLe, list_sum, mva_sat_sum
+from RattleGenerated.Prelude use Some, bit_and, min, pos, ℤ, ◌+ℤ◌, ◌-ℤ◌, ◌<ℤ◌, ◌≤ℤ◌
+from RattleIntegers.Integer use magnitude, neg_ℤ, negsuc, positive_part
+from native.List use
+    get_elem?, get_elem?-eq-get_or, get_or, get_or-set-ne, get_or-set_same, length, length-set, set
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Exact telescoping moving-window sum lemmas (0 axioms)
+
+pub get_or_le_list_sum : (xs : List ℕ) (i : ℕ) → i < length xs → get_or xs i 0 ≤ list_sum xs
+get_or_le_list_sum [] _ hi = absurd omega
+get_or_le_list_sum (x ∷ xs) zero _ = omega
+get_or_le_list_sum (x ∷ xs) (suc i) hi = omega (get_or_le_list_sum xs i omega)
+
+pub list_sum_set : (xs : List ℕ) (i v : ℕ)
+    → i < length xs
+    → list_sum (set xs i v) + get_or xs i 0 ≡ list_sum xs + v
+list_sum_set [] _ _ hi = absurd omega
+list_sum_set (x ∷ xs) zero v _ = omega
+list_sum_set (x ∷ xs) (suc i) v hi = omega (list_sum_set xs i v omega)
+
+pub all_le_list_sum : (limit : ℕ) (xs : List ℕ) → AllLe limit xs → list_sum xs ≤ length xs * limit
+all_le_list_sum limit [] _ = omega
+all_le_list_sum limit (x ∷ xs) hall =
+    let hx : x ≤ limit = hall 0 omega in
+    let htail : AllLe limit xs = λ j hj. hall (suc j) omega in
+    let ih = all_le_list_sum limit xs htail in
+    omega only (hx, ih)
+
+pub all_le_set : (limit : ℕ) (xs : List ℕ) (idx v : ℕ)
+    → idx < length xs
+    → AllLe limit xs
+    → v ≤ limit
+    → AllLe limit (set xs idx v)
+all_le_set limit xs idx v hidx hall hv i hi =
+    let hi' : i < length xs = subst (λ m. i < m) (length-set xs idx v) hi in
+    elim (same_or_not i idx) [
+      | inl eq ↦
+          subst (λ x. x ≤ limit)
+            (sym (ap (λ j. get_or (set xs idx v) j 0) eq ∙ get_or-set_same xs idx v 0 hidx))
+            hv
+      | inr neq ↦
+          subst (λ x. x ≤ limit)
+            (sym (get_or-set-ne xs idx i v 0 (λ e. neq (sym e))))
+            (hall i hi')
+    ]
+
+-- Upstream u16 MVA step equals exact telescoping sum whenever non-saturating (mv_sum + sqf <= 65535).
+pub mva_u16_telescoping : (buf : List ℕ) (ptr mv_sum sqf : ℕ)
+    → ptr < length buf
+    → mv_sum ≡ list_sum buf
+    → mv_sum + sqf ≤ 65535
+    → mva_sat_sum mv_sum sqf (get_or buf ptr 0) ≡ list_sum (set buf ptr sqf)
+mva_u16_telescoping buf ptr mv_sum sqf hptr hsum hnosat =
+    let hold = get_or_le_list_sum buf ptr hptr in
+    let hset = list_sum_set buf ptr sqf hptr in
+    omega only (hsum, hnosat, hold, hset)
+
+pub ruleset default_tactic = (auto, with_elements, with_lists, signed, get_or_le_list_sum, list_sum_set, all_le_list_sum, all_le_set, mva_u16_telescoping)
+
+pub mva_telescoping_step-overflow_add-new_acc {𝓁} : mva_telescoping_step-overflow_add-new_acc-goal {𝓁}
+mva_telescoping_step-overflow_add-new_acc known =
+    let hbound = all_le_list_sum 30000 known.args.mva_buf.old known.requires.elems_ok in
+    omega only (hbound, known.requires.sum_inv, known.requires.sqf_ok, known.ranges.mva_buf-length)
+
+pub mva_telescoping_step-returns-clause-zero_drift {𝓁} : mva_telescoping_step-returns-clause-zero_drift-goal {𝓁}
+mva_telescoping_step-returns-clause-zero_drift known =
+    let hptr : known.args.mva_ptr < length known.args.mva_buf.old =
+        omega only (known.requires.ptr_lt, known.ranges.mva_buf-length) in
+    let hold_eq : known.old.result ≡ get_or known.args.mva_buf.old known.args.mva_ptr 0 =
+        let eq_some = sym known.element-mva_buf.is ∙ get_elem?-eq-get_or known.args.mva_buf.old 0 hptr in
+        grind_qf only (known.old.is, eq_some) in
+    let hold_le = get_or_le_list_sum known.args.mva_buf.old known.args.mva_ptr hptr in
+    let hset = list_sum_set known.args.mva_buf.old known.args.mva_ptr known.args.sqf_val hptr in
+    let hall_new = all_le_set 30000 known.args.mva_buf.old known.args.mva_ptr known.args.sqf_val
+        hptr known.requires.elems_ok known.requires.sqf_ok in
+    let hbound_new = all_le_list_sum 30000 (set known.args.mva_buf.old known.args.mva_ptr known.args.sqf_val) hall_new in
+    let hlen_new = length-set known.args.mva_buf.old known.args.mva_ptr known.args.sqf_val in
+    let heq : known.new_acc.result ≡ list_sum known.args.mva_buf.new =
+        grind_qf only (known.new_acc.is, known.requires.sum_inv, hold_eq, hold_le, hset, known.end-mva_buf) in
+    let hle : known.new_acc.result ≤ 900000 =
+        grind_qf only (heq, known.end-mva_buf, hbound_new, hlen_new, known.ranges.mva_buf-length) in
+    (heq, hle)

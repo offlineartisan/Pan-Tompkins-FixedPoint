@@ -1,0 +1,17 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.pt_detector.crate.given use process_chunk-given
+from RattleGenerated.Prelude use ◌≡◌
+from native.List use length
+
+abbrev pub process_chunk {𝓁} : process_chunk-given {𝓁, _}
+process_chunk = record {
+  loop-i = λ now.
+    now.i ≤ now.n
+    × length now.out.old ≡ now.n
+    × now.rr1_p < 8
+    × now.rr2_p < 8;
+  loop-i-measure = λ now. now.n - now.i;
+}

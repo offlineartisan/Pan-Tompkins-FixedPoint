@@ -1,0 +1,150 @@
+//! C ABI bridge exporting proved Pan-Tompkins Rattle kernels.
+//! Slices cross as `(pointer, length)`. No heap ownership crosses this boundary.
+#![targets("x86_64-linux")]
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pt_preproc_chunk(
+    ptrs: &mut [usize; 3],
+    st_i16: &mut [i16; 6],
+    st_u16: &mut [u16; 3],
+    lp_buf: &mut [i16; 12],
+    hp_buf: &mut [i16; 32],
+    dr_buf: &mut [i16; 4],
+    mva_buf: &mut [u16; 30],
+    samples: &[i16],
+    out_i16: &mut [[i16; 3]],
+    out_u16: &mut [[u16; 2]],
+) {
+    if ptrs[0] >= 12
+        || ptrs[1] >= 32
+        || ptrs[2] >= 30
+        || samples.len() != out_i16.len()
+        || samples.len() != out_u16.len()
+    {
+        return;
+    }
+    pt_preproc::process_chunk_typed(
+        ptrs, st_i16, st_u16, lp_buf, hp_buf, dr_buf, mva_buf, samples, out_i16, out_u16,
+    );
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pt_detector_chunk(
+    det_i16: &mut [i16; 26],
+    det_u16: &mut [u16; 10],
+    rr_ptrs: &mut [usize; 2],
+    rr1_buf: &mut [i16; 8],
+    rr2_buf: &mut [i16; 8],
+    pre_i16: &[[i16; 3]],
+    pre_u16: &[[u16; 2]],
+    out: &mut [[i32; 14]],
+) -> bool {
+    if rr_ptrs[0] >= 8
+        || rr_ptrs[1] >= 8
+        || pre_i16.len() != pre_u16.len()
+        || pre_i16.len() != out.len()
+    {
+        return false;
+    }
+    pt_detector::process_chunk(
+        det_i16, det_u16, rr_ptrs, rr1_buf, rr2_buf, pre_i16, pre_u16, out,
+    )
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pt_opt_process_block(
+    ptrs: &mut [usize; 5],
+    pre_i16: &mut [i16; 10],
+    pre_u16: &mut [u16; 3],
+    peak_i16: &mut [i16; 5],
+    peak_u16: &mut [u16; 3],
+    det_i16: &mut [i16; 21],
+    det_u16: &mut [u16; 7],
+    lp_ring: &mut [i16; 16],
+    hp_ring: &mut [i16; 32],
+    mva_ring: &mut [u16; 32],
+    rr1_buf: &mut [i16; 8],
+    rr2_buf: &mut [i16; 8],
+    samples: &[i16],
+    out: &mut [[i32; 14]],
+) {
+    if ptrs[0] >= 16
+        || ptrs[1] >= 32
+        || ptrs[2] >= 32
+        || ptrs[3] >= 8
+        || ptrs[4] >= 8
+        || samples.len() != out.len()
+    {
+        return;
+    }
+    pt_opt_pipeline::process_block_opt(
+        ptrs, pre_i16, pre_u16, peak_i16, peak_u16, det_i16, det_u16, lp_ring, hp_ring, mva_ring,
+        rr1_buf, rr2_buf, samples, out,
+    );
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pt_opt_preproc_block(
+    ptrs: &mut [usize; 3],
+    pre_i16: &mut [i16; 10],
+    pre_u16: &mut [u16; 3],
+    lp_ring: &mut [i16; 16],
+    hp_ring: &mut [i16; 32],
+    mva_ring: &mut [u16; 32],
+    samples: &[i16],
+    lpf_out: &mut [i16],
+    hpf_out: &mut [i16],
+    drf_out: &mut [i16],
+    sqf_out: &mut [u16],
+    mva_out: &mut [u16],
+) {
+    let n = samples.len();
+    if ptrs[0] >= 16
+        || ptrs[1] >= 32
+        || ptrs[2] >= 32
+        || lpf_out.len() != n
+        || hpf_out.len() != n
+        || drf_out.len() != n
+        || sqf_out.len() != n
+        || mva_out.len() != n
+    {
+        return;
+    }
+    pt_opt_pipeline::process_preproc_opt(
+        ptrs, pre_i16, pre_u16, lp_ring, hp_ring, mva_ring, samples, lpf_out, hpf_out, drf_out,
+        sqf_out, mva_out,
+    );
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pt_opt_detector_block(
+    peak_i16: &mut [i16; 5],
+    peak_u16: &mut [u16; 3],
+    det_i16: &mut [i16; 21],
+    det_u16: &mut [u16; 7],
+    rr_ptrs: &mut [usize; 2],
+    rr1_buf: &mut [i16; 8],
+    rr2_buf: &mut [i16; 8],
+    lpf: &[i16],
+    hpf: &[i16],
+    drf: &[i16],
+    sqf: &[u16],
+    mva: &[u16],
+    out: &mut [[i32; 14]],
+) -> bool {
+    let n = lpf.len();
+    if rr_ptrs[0] >= 8
+        || rr_ptrs[1] >= 8
+        || hpf.len() != n
+        || drf.len() != n
+        || sqf.len() != n
+        || mva.len() != n
+        || out.len() != n
+    {
+        return false;
+    }
+    pt_opt_pipeline::process_detector_opt(
+        peak_i16, peak_u16, det_i16, det_u16, rr_ptrs, rr1_buf, rr2_buf, lpf, hpf, drf, sqf, mva,
+        out,
+    )
+}

@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+PT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(cd "$PT_DIR/../.." && pwd)"
+PROTOTYPES="$REPO_ROOT/prototypes"
+GEDK_APP="$PT_DIR/gedk_app"
+ORACLE="$PT_DIR/oracle"
+
+echo "=== 1. Bazel proofs & unit tests (--nocache_test_results) ==="
+(
+    cd "$PROTOTYPES"
+    bazel test //pan_tompkins/... --nocache_test_results
+    bazel build //pan_tompkins:pt_bridge //pan_tompkins:libpan_tompkins_rattle.so
+)
+
+echo "=== 2. Zero-axiom check ==="
+if grep -rnE '\baxiom\b|proved\s*=\s*False|unproved' "$PROTOTYPES/pan_tompkins"; then
+    echo "ERROR: axiom or proved=False found in prototypes/pan_tompkins" >&2
+    exit 1
+fi
+echo "Zero axioms verified across prototypes/pan_tompkins."
+
+echo "=== 3. Cargo fmt & tests (pure Rust + --features rattle) ==="
+(
+    cd "$GEDK_APP"
+    cargo fmt --check
+    cargo test --offline --release
+    cargo test --offline --release --features rattle
+    cargo build --offline --release --features rattle --example parity_bench
+)
+
+echo "=== 4. Byte-for-byte oracle cmp & 100k drift check across all selectors ==="
+TARGET_DIR="${CARGO_TARGET_DIR:-$GEDK_APP/target}"
+BIN="$TARGET_DIR/release/examples/parity_bench"
+TMP="$(mktemp -d)"
+trap 'rm -rf -- "$TMP"' EXIT
+
+VECTORS=(ecg_real impulse silence extreme_swings synthetic_qrs_100k)
+SELECTORS=(rust preproc detector all opt)
+
+for sel in "${SELECTORS[@]}"; do
+    PAN_TOMPKINS_RATTLE="$sel" "$BIN" verify
+    for vec in "${VECTORS[@]}"; do
+        PAN_TOMPKINS_RATTLE="$sel" "$BIN" dump "$vec" > "$TMP/${sel}_${vec}.out.bin"
+        cmp "$ORACLE/golden/${vec}.out.bin" "$TMP/${sel}_${vec}.out.bin"
+    done
+    printf 'selector=%-8s matched all 5 oracle golden files byte-for-byte (0 differing bytes)\n' "$sel"
+done
+
+echo "=== ALL PAN_TOMPKINS CHECKS PASSED ==="

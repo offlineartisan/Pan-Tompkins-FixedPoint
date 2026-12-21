@@ -1,0 +1,12 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "pt_detector",
+    visibility = ["//pan_tompkins:__subpackages__"],
+    deps = ["@rattle//library/std"],
+)
+
+rattle_test(
+    name = "pt_detector_test",
+    crate = ":pt_detector",
+)

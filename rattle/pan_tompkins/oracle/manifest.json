@@ -1,0 +1,489 @@
+{
+  "algorithm": "pan_tompkins",
+  "upstream_repo": "hooman650/Pan-Tompkins-FixedPoint",
+  "upstream_commit": "233cec0a3b9bc57f2e64bf34bdf19649a2681375",
+  "regime": "A (exact 0 LSB fixed-point integer parity with upstream PanTompkins.c)",
+  "compiler": "gcc (GCC) 16.2.1 20260810",
+  "compile_command": "gcc -O2 -Wall -Wextra -I../upstream oracle/gen_oracle.c -o /tmp/pt_oracle",
+  "driver_note": "upstream/PanTompkins.h:109 declares int16_t PeakDtcI(void) while upstream/PanTompkins.c:647 defines uint16_t PeakDtcI(void), causing GCC 16 and Clang to reject compiling PanTompkins.c unmodified as a separate TU. oracle/gen_oracle.c keeps upstream/ strictly untouched by renaming only that conflicting declaration to an unused symbol, declaring uint16_t PeakDtcI(void), and #including PanTompkins.c verbatim.",
+  "filter_config": {
+    "FILTER_FORM": 2,
+    "FILTER_FORM_name": "Direct Form II",
+    "sampling_frequency_hz": 200,
+    "LP_BUFFER_SIZE": 12,
+    "HP_BUFFER_SIZE": 32,
+    "DR_BUFFER_SIZE": 4,
+    "MVA_BUFFER_SIZE": 30,
+    "RR_BUFFER_SIZE": 8,
+    "PT150MS": 30,
+    "PT200MS": 40,
+    "PT360MS": 72,
+    "PT1000MS": 200,
+    "PT2000MS": 400,
+    "PT4000MS": 800,
+    "GENERAL_DELAY": 38,
+    "RR92PERCENT": 184,
+    "RR116PERCENT": 232,
+    "RR166PERCENT": 332,
+    "SQR_LIM_VAL": 256,
+    "SQR_LIM_OUT": 30000,
+    "MVA_LIM_VAL": 32000
+  },
+  "input_schema": {
+    "format": "raw little-endian int16_t stream",
+    "element_bytes": 2
+  },
+  "output_schema": {
+    "format": "raw little-endian int32_t records (14 fields per sample, 56 bytes/sample)",
+    "fields_per_sample": 14,
+    "record_bytes": 56,
+    "fields": [
+      {
+        "index": 0,
+        "name": "beat_delay",
+        "source": "PT_StateMachine(sample)",
+        "upstream_type": "int16_t",
+        "encoded_type": "i32_le"
+      },
+      {
+        "index": 1,
+        "name": "lpf_val",
+        "source": "PT_get_LPFilter_output()",
+        "upstream_type": "int16_t",
+        "encoded_type": "i32_le"
+      },
+      {
+        "index": 2,
+        "name": "hpf_val",
+        "source": "PT_get_HPFilter_output()",
+        "upstream_type": "int16_t",
+        "encoded_type": "i32_le"
+      },
+      {
+        "index": 3,
+        "name": "drf_val",
+        "source": "PT_get_DRFilter_output()",
+        "upstream_type": "int16_t",
+        "encoded_type": "i32_le"
+      },
+      {
+        "index": 4,
+        "name": "sqf_val",
+        "source": "PT_get_SQRFilter_output()",
+        "upstream_type": "uint16_t",
+        "encoded_type": "i32_le (zero-extended)"
+      },
+      {
+        "index": 5,
+        "name": "mva_val",
+        "source": "PT_get_MVFilter_output()",
+        "upstream_type": "uint16_t",
+        "encoded_type": "i32_le (zero-extended)"
+      },
+      {
+        "index": 6,
+        "name": "th_i1",
+        "source": "PT_get_ThI1_output()",
+        "upstream_type": "uint16_t",
+        "encoded_type": "i32_le (zero-extended)"
+      },
+      {
+        "index": 7,
+        "name": "th_f1",
+        "source": "PT_get_ThF1_output()",
+        "upstream_type": "int16_t",
+        "encoded_type": "i32_le"
+      },
+      {
+        "index": 8,
+        "name": "spki",
+        "source": "PT_get_SKPI_output()",
+        "upstream_type": "uint16_t",
+        "encoded_type": "i32_le (zero-extended; note upstream typo SKPI)"
+      },
+      {
+        "index": 9,
+        "name": "npki",
+        "source": "PT_get_NPKI_output()",
+        "upstream_type": "uint16_t",
+        "encoded_type": "i32_le (zero-extended)"
+      },
+      {
+        "index": 10,
+        "name": "spkf",
+        "source": "PT_get_SPKF_output()",
+        "upstream_type": "int16_t",
+        "encoded_type": "i32_le"
+      },
+      {
+        "index": 11,
+        "name": "npkf",
+        "source": "PT_get_NPKF_output()",
+        "upstream_type": "int16_t",
+        "encoded_type": "i32_le"
+      },
+      {
+        "index": 12,
+        "name": "hr_state",
+        "source": "PT_get_HRState_output()",
+        "upstream_type": "int16_t",
+        "encoded_type": "i32_le"
+      },
+      {
+        "index": 13,
+        "name": "pt_state",
+        "source": "PT_get_State_output()",
+        "upstream_type": "int16_t",
+        "encoded_type": "i32_le (defined in PanTompkins.c:855, omitted from PanTompkins.h)"
+      }
+    ],
+    "excluded_getters": [
+      {
+        "name": "PT_get_ShortTimeHR_output(int16_t Fs)",
+        "reason": "Computes 60 / (Recent_RR_M / Fs), which divides by zero (SIGFPE) whenever Recent_RR_M < Fs (HR > 60 BPM)."
+      },
+      {
+        "name": "PT_get_LongTimeHR_output(int16_t Fs)",
+        "reason": "Computes 60 / (RR_M / Fs), which divides by zero (SIGFPE) whenever RR_M < Fs (HR > 60 BPM)."
+      }
+    ]
+  },
+  "upstream_quirks": [
+    "PanTompkins.h:109 declares int16_t PeakDtcI(void); PanTompkins.c:647 defines uint16_t PeakDtcI(void).",
+    "PanTompkins.h:128 / PanTompkins.c:918 spells getter PT_get_SKPI_output (returns PT_dptr->SPKI).",
+    "PanTompkins.c:855 defines PT_get_State_output(void) without declaring it in PanTompkins.h.",
+    "PanTompkins.c:476 (LPFilter) and 528 (HPFilter) apply `| 0xF800` when negative (w < 0 / y_h < 0) after arithmetic right shift.",
+    "PanTompkins.c:467 triggers UBSan left-shift-of-negative-value on signed two-s-complement left shift (e.g., LP_y_old << 1).",
+    "PanTompkins.c:301 T-wave test comment says 0.5*prev_slope but code checks Best_PeakDR < (Old_PeakDR >> 2) (0.25*prev_slope).",
+    "PanTompkins.c:377 resets via PT_init() when Count_SinceRR > PT4000MS (800 samples)."
+  ],
+  "upstream_csv_check": {
+    "reference": "upstream/sample output/output.csv",
+    "rows_checked": 13080,
+    "columns_checked": 11,
+    "mismatches": 0
+  },
+  "sha256sums_file": "sha256sums.txt",
+  "vectors": [
+    {
+      "name": "ecg_real",
+      "description": "Full upstream/ecg.txt real ECG trace (matches upstream/sample output/output.csv bit-for-bit across all 13080 rows and 11 columns).",
+      "samples": 13080,
+      "input": {
+        "path": "inputs/ecg_real.i16.bin",
+        "bytes": 26160,
+        "sha256": "a132db63bbeb9852c58e520fc764b3f8fcda779a78de4588dd122e78c42a312f",
+        "min": -100,
+        "max": 99
+      },
+      "golden": {
+        "path": "golden/ecg_real.out.bin",
+        "bytes": 732480,
+        "sha256": "85990042c69102c1a607f1b5181331452903ae5af8d5b82fc7a7500813ed652b"
+      },
+      "stats": {
+        "beat_count": 71,
+        "first_beat_1based_sample": 616,
+        "last_beat_1based_sample": 12947,
+        "unique_beat_delays": [
+          78
+        ],
+        "unique_rr_diffs": [
+          163,
+          164,
+          165,
+          166,
+          167,
+          168,
+          169,
+          170,
+          171,
+          172,
+          173,
+          174,
+          175,
+          176,
+          177,
+          178,
+          179,
+          180,
+          181,
+          182,
+          183,
+          184,
+          185,
+          186,
+          188,
+          193
+        ],
+        "lpf_range": [
+          -110,
+          43
+        ],
+        "hpf_range": [
+          -15,
+          54
+        ],
+        "drf_range": [
+          -13,
+          13
+        ],
+        "sqf_range": [
+          0,
+          169
+        ],
+        "mva_range": [
+          0,
+          53
+        ],
+        "pt_states_seen": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "hr_states_seen": [
+          0,
+          1
+        ],
+        "final_pt_state": 3,
+        "final_hr_state": 0
+      }
+    },
+    {
+      "name": "impulse",
+      "description": "Impulse response: [1024, 0, 0, ...] for 2048 samples.",
+      "samples": 2048,
+      "input": {
+        "path": "inputs/impulse.i16.bin",
+        "bytes": 4096,
+        "sha256": "10c906daa65b79cb21dd8669c2f06cdb31032718178a6a9db86f4d41533bf7b6",
+        "min": 0,
+        "max": 1024
+      },
+      "golden": {
+        "path": "golden/impulse.out.bin",
+        "bytes": 114688,
+        "sha256": "f9ac82b342797b82df11e680fafc4664b88284b4709afd60f7898827a9ca7030"
+      },
+      "stats": {
+        "beat_count": 0,
+        "first_beat_1based_sample": null,
+        "last_beat_1based_sample": null,
+        "unique_beat_delays": [],
+        "unique_rr_diffs": [],
+        "lpf_range": [
+          0,
+          192
+        ],
+        "hpf_range": [
+          -18,
+          78
+        ],
+        "drf_range": [
+          -20,
+          20
+        ],
+        "sqf_range": [
+          0,
+          400
+        ],
+        "mva_range": [
+          0,
+          117
+        ],
+        "pt_states_seen": [
+          0,
+          1
+        ],
+        "hr_states_seen": [
+          0
+        ],
+        "final_pt_state": 0,
+        "final_hr_state": 0
+      }
+    },
+    {
+      "name": "silence",
+      "description": "All-zero silence for 2048 samples.",
+      "samples": 2048,
+      "input": {
+        "path": "inputs/silence.i16.bin",
+        "bytes": 4096,
+        "sha256": "ad7facb2586fc6e966c004d7d1d16b024f5805ff7cb47c7a85dabd8b48892ca7",
+        "min": 0,
+        "max": 0
+      },
+      "golden": {
+        "path": "golden/silence.out.bin",
+        "bytes": 114688,
+        "sha256": "96c94d0826105fe47c587fd79e8869ce5edbfbacdddab9f4f30c5fecba2ca6a3"
+      },
+      "stats": {
+        "beat_count": 0,
+        "first_beat_1based_sample": null,
+        "last_beat_1based_sample": null,
+        "unique_beat_delays": [],
+        "unique_rr_diffs": [],
+        "lpf_range": [
+          0,
+          0
+        ],
+        "hpf_range": [
+          0,
+          0
+        ],
+        "drf_range": [
+          0,
+          0
+        ],
+        "sqf_range": [
+          0,
+          0
+        ],
+        "mva_range": [
+          0,
+          0
+        ],
+        "pt_states_seen": [
+          0
+        ],
+        "hr_states_seen": [
+          0
+        ],
+        "final_pt_state": 0,
+        "final_hr_state": 0
+      }
+    },
+    {
+      "name": "extreme_swings",
+      "description": "Bounded ADC swings strictly in [-2048, +2048] across 4096 samples: [0..1023] square period 100, [1024..2047] sawtooth period 64, [2048..3071] fast square period 8, [3072..4095] slow square period 400. Exercises SQR_LIM_VAL=256 and SQR_LIM_OUT=30000 clamps.",
+      "samples": 4096,
+      "input": {
+        "path": "inputs/extreme_swings.i16.bin",
+        "bytes": 8192,
+        "sha256": "6738dd40aef7123fbe8cb2fc0b6ecb6dc525da5b24046db681009d94cc4571c4",
+        "min": -2048,
+        "max": 2048
+      },
+      "golden": {
+        "path": "golden/extreme_swings.out.bin",
+        "bytes": 229376,
+        "sha256": "fd2497ea6a941cf04fd450f815d0e3b09567a8d639f78011d62feb538a012a1d"
+      },
+      "stats": {
+        "beat_count": 55,
+        "first_beat_1based_sample": 468,
+        "last_beat_1based_sample": 3940,
+        "unique_beat_delays": [
+          78
+        ],
+        "unique_rr_diffs": [
+          44,
+          45,
+          49,
+          51,
+          64,
+          69,
+          87,
+          96,
+          198,
+          199,
+          201
+        ],
+        "lpf_range": [
+          -1024,
+          1015
+        ],
+        "hpf_range": [
+          -597,
+          541
+        ],
+        "drf_range": [
+          -344,
+          196
+        ],
+        "sqf_range": [
+          0,
+          30000
+        ],
+        "mva_range": [
+          0,
+          2184
+        ],
+        "pt_states_seen": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "hr_states_seen": [
+          0,
+          1
+        ],
+        "final_pt_state": 3,
+        "final_hr_state": 1
+      }
+    },
+    {
+      "name": "synthetic_qrs_100k",
+      "description": "Long-horizon deterministic periodic ECG-like QRS train (Fs=200 Hz, period=160 samples / 75 BPM, 625 cycles, amplitude [-30, +120]) for 100000 samples.",
+      "samples": 100000,
+      "input": {
+        "path": "inputs/synthetic_qrs_100k.i16.bin",
+        "bytes": 200000,
+        "sha256": "621504bb08c435317444a8066bc65dd335c713c609ff4a49c54e563a62d71cbf",
+        "min": -30,
+        "max": 120
+      },
+      "golden": {
+        "path": "golden/synthetic_qrs_100k.out.bin",
+        "bytes": 5600000,
+        "sha256": "961d631468a131776bab4e4c8472761090b0ad9b82d20517f80e865179998372"
+      },
+      "stats": {
+        "beat_count": 622,
+        "first_beat_1based_sample": 602,
+        "last_beat_1based_sample": 99962,
+        "unique_beat_delays": [
+          78
+        ],
+        "unique_rr_diffs": [
+          160
+        ],
+        "lpf_range": [
+          -9,
+          42
+        ],
+        "hpf_range": [
+          -1,
+          26
+        ],
+        "drf_range": [
+          -7,
+          6
+        ],
+        "sqf_range": [
+          0,
+          49
+        ],
+        "mva_range": [
+          0,
+          9
+        ],
+        "pt_states_seen": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "hr_states_seen": [
+          0,
+          1
+        ],
+        "final_pt_state": 3,
+        "final_hr_state": 1
+      }
+    }
+  ]
+}

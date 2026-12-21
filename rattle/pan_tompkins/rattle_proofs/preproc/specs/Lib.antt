@@ -1,0 +1,96 @@
+-- Exact fixed-point specifications for Pan-Tompkins preprocessing (FILTER_FORM = 2)
+-- and exact telescoping moving-window sum invariants (0 LSB drift forever).
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Numbers.Int use shifted_left, shifted_right, wrapped
+from RattleGenerated.Prelude use Bool, List, [], bit_and, bit_or, cond, eqb, ltb, min, pos, ℤ, ◌+ℤ◌, ◌-ℤ◌, ◌<ℤ◌, ◌≤ℤ◌, ◌∷◌
+from RattleIntegers.Integer use ltb_ℤ, magnitude, negsuc
+from native.List use get_or, length, set
+
+-- ---- Ring buffer index transitions
+
+abbrev pub lp_half_ptr : ℕ → ℕ
+lp_half_ptr ptr = cond (ltb ptr 6) (ptr + 6) (ptr - 6)
+
+abbrev pub lp_next_ptr : ℕ → ℕ
+lp_next_ptr ptr = cond (eqb (ptr + 1) 12) 0 (ptr + 1)
+
+abbrev pub hp_half_ptr : ℕ → ℕ
+hp_half_ptr ptr = cond (ltb ptr 16) (ptr + 16) (ptr - 16)
+
+abbrev pub hp_prev_ptr : ℕ → ℕ
+hp_prev_ptr hp = cond (eqb hp 0) 31 (hp - 1)
+
+abbrev pub hp_next_ptr : ℕ → ℕ
+hp_next_ptr ptr = cond (eqb (ptr + 1) 32) 0 (ptr + 1)
+
+abbrev pub mva_next_ptr : ℕ → ℕ
+mva_next_ptr ptr = cond (eqb (ptr + 1) 30) 0 (ptr + 1)
+
+-- ---- Filter step arithmetic specifications (exact Direct Form II)
+
+abbrev pub lp_w_spec : ℤ → ℤ → ℤ → ℤ → ℤ → ℤ
+lp_w_spec y_old y_new val buf_hp buf_p =
+    wrapped 16
+      (wrapped 16
+        (wrapped 16
+          (wrapped 16 (shifted_left 16 y_old 1 -ℤ y_new) +ℤ val)
+          -ℤ shifted_left 16 buf_hp 1)
+        +ℤ buf_p)
+
+-- LP gain-down: w >> 5 (for w < 0, (w >> 5) | 0xF800 == w >> 5 in 16-bit two's complement).
+abbrev pub lp_gain_spec : ℤ → ℤ
+lp_gain_spec w = shifted_right w 5
+
+abbrev pub hp_yh_spec : ℤ → ℤ → ℤ → ℤ → ℤ → ℤ
+hp_yh_spec y_h buf_p lpf buf_hp buf_prev =
+    wrapped 16
+      (y_h +ℤ wrapped 16
+        (wrapped 16
+          (wrapped 16 (shifted_right buf_p 5 -ℤ shifted_right lpf 5) +ℤ buf_hp)
+          -ℤ buf_prev))
+
+-- HP gain-down preserving upstream PanTompkins.c:528 `| 0xF800` quirk on negative y_h:
+-- For y_h >= 0: y_h >> 1.
+-- For y_h < 0: ((y_h >> 1) | -2048) == -2048 + ((y_h >> 1) mod 2048).
+abbrev pub hp_gain_spec : ℤ → ℤ
+hp_gain_spec y_h =
+    let s = shifted_right y_h 1 in
+    cond (ltb_ℤ y_h (pos 0))
+      (cond (ltb_ℤ s (negsuc 2047))
+        (pos (RattleIntegers.Integer.modulo s 2048) -ℤ pos 2048)
+        s)
+      s
+
+abbrev pub deriv_spec : ℤ → ℤ → ℤ → ℤ → ℤ
+deriv_spec dr0 dr2 dr3 hpf =
+    shifted_right
+      (wrapped 16
+        (wrapped 16 (dr0 -ℤ dr2) +ℤ shifted_left 16 (wrapped 16 (hpf -ℤ dr3)) 1))
+      3
+
+-- Saturating squaring filter (SQR_LIM_VAL = 256, SQR_LIM_OUT = 30000).
+-- Preserves upstream PanTompkins.c:579-591 exact semantics including |drf| == 256 -> 0 wrap.
+abbrev pub sqr_spec : ℤ → ℕ
+sqr_spec drf =
+    cond (ltb_ℤ (pos 256) drf) 30000
+      (cond (ltb_ℤ drf (negsuc 255)) 30000
+        (let m = magnitude drf in
+         cond (ltb m 256) (min (m * m) 30000) 0))
+
+-- Upstream saturating u16 MVA accumulator step:
+-- mv_sum' = saturating_sub (saturating_add mv_sum sqf) old.
+abbrev pub mva_sat_sum : ℕ → ℕ → ℕ → ℕ
+mva_sat_sum mv_sum sqf old = min (mv_sum + sqf) 65535 - old
+
+abbrev pub mva_val_spec : ℕ → ℕ
+mva_val_spec mv_sum = mv_sum / 30
+
+-- ---- Exact telescoping moving-window sum specifications (Pattern 5)
+
+abbrev pub AllLe : ℕ → List ℕ → Type 0
+AllLe limit xs = (i : ℕ) → i < length xs → get_or xs i 0 ≤ limit
+
+abbrev pub list_sum : List ℕ → ℕ
+list_sum [] = 0
+list_sum (x ∷ xs) = x + list_sum xs

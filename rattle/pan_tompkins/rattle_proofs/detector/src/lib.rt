@@ -1,0 +1,685 @@
+//! Verified fixed-point Pan-Tompkins peak detector, adaptive thresholds, RR averaging,
+//! T-wave discrimination, search-back, and 4000ms reset state machine.
+//!
+//! Formally proved in AnTT (`#![total]`, 0 axioms):
+//! 1. Zero panics, zero array out-of-bounds accesses, zero integer overflow/underflow.
+//! 2. Exact fixed-point threshold updates (proving `ThI1` stays in `[0, 65535]` and `ThF1`
+//!    stays in `[-32768, 32767]` even when `SPK < NPK`).
+//! 3. Exact RR ring indexing (`rr1_p < 8`, `rr2_p < 8`) and overflow-free RR limit formulas.
+//! 4. Safe divide-by-zero-free heart rate calculation (`hr_bpm_safe`).
+#![targets("x86_64-linux")]
+
+ghost { from RattleIntegers.Integer use negsuc };
+ghost { from native.List use get_or };
+
+pub const PT200MS: i16 = 40;
+pub const PT360MS: i16 = 72;
+pub const PT1000MS: i16 = 200;
+pub const PT2000MS: i16 = 400;
+pub const PT4000MS: i16 = 800;
+pub const GENERAL_DELAY: i16 = 38;
+
+pub const RR92PERCENT: i16 = 184;
+pub const RR116PERCENT: i16 = 232;
+pub const RR166PERCENT: i16 = 332;
+
+pub const START_UP: i16 = 0;
+pub const LEARN_PH_1: i16 = 1;
+pub const LEARN_PH_2: i16 = 2;
+pub const DETECTING: i16 = 3;
+
+pub const REGULAR_HR: i16 = 0;
+pub const IRREGULAR_HR: i16 = 1;
+
+/// Safe BPM conversion (fixes upstream `60 / (RR_M / Fs)` divide-by-zero when `RR_M < Fs`).
+#[inline]
+#[total]
+pub fn hr_bpm_safe(rr_samples: i16, fs_hz: i16) -> Option<i16>
+    ensures none_on_nonpos { (rr_samples ≤ℤ pos 0) → result ≡ None }
+    ensures none_on_bad_fs { (fs_hz ≤ℤ pos 0) → result ≡ None }
+{
+    if rr_samples <= 0 || fs_hz <= 0 {
+        return None;
+    }
+    let num: i32 = 60i32 * (fs_hz as i32);
+    let bpm: i32 = num / (rr_samples as i32);
+    if bpm > 32767 {
+        Some(32767)
+    } else {
+        Some(bpm as i16)
+    }
+}
+
+/// Signed peak detector (`PeakDtcBP` and `PeakDtcDR`).
+/// Returns `(new_prev, new_prev_prev, new_best)`.
+#[inline]
+#[total]
+pub fn peak_dtc_signed(sample: i16, prev: i16, prev_prev: i16, best: i16) -> (i16, i16, i16)
+    ensures history { result.0 ≡ specs.abs_i16_wrap sample × result.1 ≡ prev }
+    ensures best_mono { best ≤ℤ result.2 }
+{
+    let mag: i16 = if sample < 0 {
+        sample.wrapping_neg()
+    } else {
+        sample
+    };
+    let new_best: i16 = if mag <= prev && prev > prev_prev {
+        if prev > best { prev } else { best }
+    } else {
+        best
+    };
+    (mag, prev, new_best)
+}
+
+/// Integrated signal peak detector (`PeakDtcI`).
+/// Returns `(peaki, new_prev, new_prev_prev)`.
+#[inline]
+#[total]
+pub fn peak_dtc_i(mva: u16, prev: u16, prev_prev: u16) -> (u16, u16, u16)
+    ensures exact {
+        result.0 ≡ specs.peak_i_val mva prev prev_prev
+        × result.1 ≡ mva
+        × result.2 ≡ prev
+    }
+{
+    let p: u16 = if mva <= prev && prev > prev_prev {
+        prev
+    } else {
+        0
+    };
+    (p, mva, prev)
+}
+
+/// Blank-time gating (`PanTompkins.c:240-263`).
+/// Returns `(effective_peaki, new_blank_cnt, new_peaki_temp)`.
+#[inline]
+#[total]
+pub fn blank_time_step(peaki: u16, blank_cnt: i16, peaki_temp: u16) -> (u16, i16, u16) {
+    if peaki == 0 && blank_cnt != 0 {
+        let nb: i16 = blank_cnt.wrapping_sub(1);
+        if nb == 0 {
+            (peaki_temp, 0, peaki_temp)
+        } else {
+            (0, nb, peaki_temp)
+        }
+    } else if peaki != 0 && blank_cnt == 0 {
+        (0, PT200MS, peaki)
+    } else if peaki != 0 {
+        if peaki > peaki_temp {
+            (0, PT200MS, peaki)
+        } else {
+            let nb: i16 = blank_cnt.wrapping_sub(1);
+            if nb == 0 {
+                (peaki_temp, 0, peaki_temp)
+            } else {
+                (0, nb, peaki_temp)
+            }
+        }
+    } else {
+        (peaki, blank_cnt, peaki_temp)
+    }
+}
+
+/// Compute `ThI1 = NPKI + ((SPKI - NPKI) >> 2)` and `ThI2 = ThI1 >> 1` with zero overflow/underflow.
+#[inline]
+#[total]
+pub fn compute_th_i(spki: u16, npki: u16) -> (u16, u16)
+    ensures exact {
+        pos result.0 ≡ specs.th_i1_formula spki npki
+        × result.1 ≡ result.0 / 2
+    }
+{
+    let diff: i32 = (spki as i32) - (npki as i32);
+    let th1_i32: i32 = (npki as i32) + diff.wrapping_shr(2);
+    let th1: u16 = th1_i32 as u16;
+    let th2: u16 = th1 >> 1;
+    (th1, th2)
+}
+
+/// Compute `ThF1 = NPKF + ((SPKF - NPKF) >> 2)` and `ThF2 = ThF1 >> 1` with zero overflow.
+#[inline]
+#[total]
+pub fn compute_th_f(spkf: i16, npkf: i16) -> (i16, i16)
+    ensures exact {
+        result.0 ≡ specs.th_f1_formula spkf npkf
+    }
+{
+    let diff: i32 = (spkf as i32) - (npkf as i32);
+    let th1_i32: i32 = (npkf as i32) + diff.wrapping_shr(2);
+    let th1: i16 = th1_i32 as i16;
+    let th2: i16 = th1.wrapping_shr(1);
+    (th1, th2)
+}
+
+/// Update integrated-signal adaptive thresholds (`UpdateThI`).
+/// Returns `(new_spki, new_npki, new_th_i1, new_th_i2)`.
+#[inline]
+#[total]
+pub fn update_th_i(spki: u16, npki: u16, peaki: u16, is_noise: bool) -> (u16, u16, u16, u16)
+    ensures exact {
+        pos result.2 ≡ specs.th_i1_formula result.0 result.1
+        × result.3 ≡ result.2 / 2
+    }
+{
+    let new_spki: u16;
+    let new_npki: u16;
+    if is_noise {
+        new_spki = spki;
+        new_npki = (npki - (npki >> 3)) + (peaki >> 3);
+    } else {
+        new_spki = (spki - (spki >> 3)) + (peaki >> 3);
+        new_npki = npki;
+    }
+    let (th1, th2) = compute_th_i(new_spki, new_npki);
+    (new_spki, new_npki, th1, th2)
+}
+
+/// Update band-pass adaptive thresholds (`UpdateThF`).
+/// Returns `(new_spkf, new_npkf, new_th_f1, new_th_f2)`.
+#[inline]
+#[total]
+pub fn update_th_f(spkf: i16, npkf: i16, peakf: i16, is_noise: bool) -> (i16, i16, i16, i16)
+    ensures exact {
+        result.2 ≡ specs.th_f1_formula result.0 result.1
+    }
+{
+    let new_spkf: i16;
+    let new_npkf: i16;
+    if is_noise {
+        new_spkf = spkf;
+        new_npkf = npkf.wrapping_sub(npkf.wrapping_shr(3)).wrapping_add(peakf.wrapping_shr(3));
+    } else {
+        new_spkf = spkf.wrapping_sub(spkf.wrapping_shr(3)).wrapping_add(peakf.wrapping_shr(3));
+        new_npkf = npkf;
+    }
+    let (th1, th2) = compute_th_f(new_spkf, new_npkf);
+    (new_spkf, new_npkf, th1, th2)
+}
+
+/// Update RR averaging rings and adaptive RR limits (`UpdateRR`).
+/// Returns `(rr1_p, rr2_p, rr1_sum, rr2_sum, recent_rr_m, rr_m, rr_low_l, rr_high_l, rr_missed_l, hr_state, th_i1, th_f1)`.
+#[inline]
+#[total]
+pub fn update_rr(
+    rr1_buf: &mut [i16; 8],
+    rr2_buf: &mut [i16; 8],
+    rr1_p: usize,
+    rr2_p: usize,
+    rr1_sum: i16,
+    rr2_sum: i16,
+    rr_m: i16,
+    rr_low_l: i16,
+    rr_high_l: i16,
+    th_i1: u16,
+    th_f1: i16,
+    qrs: i16,
+) -> (usize, usize, i16, i16, i16, i16, i16, i16, i16, i16, u16, i16)
+    requires ptrs_lt { rr1_p < 8 × rr2_p < 8 }
+    ensures ptrs_ok { result.0 ≡ specs.rr_next_ptr rr1_p × result.0 < 8 × result.1 < 8 }
+{
+    let new_rr1_sum: i16 = rr1_sum.wrapping_add(qrs).wrapping_sub(rr1_buf[rr1_p]);
+    rr1_buf[rr1_p] = qrs;
+    let recent_rr_m: i16 = new_rr1_sum / 8;
+    let new_rr1_p: usize = if rr1_p + 1 == 8 { 0 } else { rr1_p + 1 };
+
+    if qrs >= rr_low_l && qrs <= rr_high_l {
+        let new_rr2_sum: i16 = rr2_sum.wrapping_add(qrs).wrapping_sub(rr2_buf[rr2_p]);
+        rr2_buf[rr2_p] = qrs;
+        let new_rr_m: i16 = new_rr2_sum / 8;
+        let new_rr2_p: usize = if rr2_p + 1 == 8 { 0 } else { rr2_p + 1 };
+
+        let rrm: i32 = recent_rr_m as i32;
+        let new_low: i16 = (rrm - ((rrm * 2) / 25)) as i16;
+        let new_high: i16 = (rrm + ((rrm * 4) / 25)) as i16;
+        let rm: i32 = new_rr_m as i32;
+        let new_missed: i16 = (rm + ((rm * 33) / 50)) as i16;
+        (
+            new_rr1_p,
+            new_rr2_p,
+            new_rr1_sum,
+            new_rr2_sum,
+            recent_rr_m,
+            new_rr_m,
+            new_low,
+            new_high,
+            new_missed,
+            REGULAR_HR,
+            th_i1,
+            th_f1,
+        )
+    } else {
+        let rrm: i32 = recent_rr_m as i32;
+        let new_missed: i16 = (rrm + ((rrm * 33) / 50)) as i16;
+        (
+            new_rr1_p,
+            rr2_p,
+            new_rr1_sum,
+            rr2_sum,
+            recent_rr_m,
+            rr_m,
+            rr_low_l,
+            rr_high_l,
+            new_missed,
+            IRREGULAR_HR,
+            th_i1 >> 1,
+            th_f1.wrapping_shr(1),
+        )
+    }
+}
+
+/// Coarse-grained block detector entry point over typed flat state arrays.
+///
+/// `det_i16` layout (26 elements):
+///   0: pt_state, 1: recent_rr_m, 2: th_f1, 3: spkf, 4: npkf, 5: th_f2,
+///   6: rr_m, 7: rr_low_l, 8: rr_high_l, 9: rr_missed_l, 10: hr_state,
+///   11: prev_val_bp, 12: prev_prev_val_bp, 13: best_peak_bp,
+///   14: prev_val_dr, 15: prev_prev_val_dr, 16: best_peak_dr, 17: old_peak_dr,
+///   18: count_since_rr, 19: rr1_sum, 20: rr2_sum, 21: blank_time_cnt,
+///   22: sb_cnt_i, 23: sb_peak_bp, 24: sb_peak_dr, 25: st_mean_pk_bp
+///
+/// `det_u16` layout (10 elements):
+///   0: th_i1, 1: spki, 2: npki, 3: th_i2, 4: peaki_temp,
+///   5: st_mx_pk, 6: st_mean_pk, 7: prev_val, 8: prev_prev_val, 9: sb_peak_i
+///
+/// `rr_ptrs`: `[rr1_p, rr2_p]`
+/// `pre_i16[i]`: `[lpf_val, hpf_val, drf_val]`
+/// `pre_u16[i]`: `[sqf_val, mva_val]`
+///
+/// Returns `true` if `Count_SinceRR > PT4000MS` triggered `PT_init()` reset.
+#[total]
+pub fn process_chunk(
+    det_i16: &mut [i16; 26],
+    det_u16: &mut [u16; 10],
+    rr_ptrs: &mut [usize; 2],
+    rr1_buf: &mut [i16; 8],
+    rr2_buf: &mut [i16; 8],
+    pre_i16: &[[i16; 3]],
+    pre_u16: &[[u16; 2]],
+    out: &mut [[i32; 14]],
+) -> bool
+    requires len_eq { length pre_i16.now ≡ length pre_u16.now × length pre_i16.now ≡ length out.old }
+    requires ptrs_ok { get_or rr_ptrs.old 0 0 < 8 × get_or rr_ptrs.old 1 0 < 8 }
+    ensures len_kept { length out.new ≡ length pre_i16.now }
+    ensures ptrs_kept { get_or rr_ptrs.new 0 0 < 8 × get_or rr_ptrs.new 1 0 < 8 }
+{
+    let mut pt_state: i16 = det_i16[0];
+    let mut recent_rr_m: i16 = det_i16[1];
+    let mut th_f1: i16 = det_i16[2];
+    let mut spkf: i16 = det_i16[3];
+    let mut npkf: i16 = det_i16[4];
+    let mut th_f2: i16 = det_i16[5];
+    let mut rr_m: i16 = det_i16[6];
+    let mut rr_low_l: i16 = det_i16[7];
+    let mut rr_high_l: i16 = det_i16[8];
+    let mut rr_missed_l: i16 = det_i16[9];
+    let mut hr_state: i16 = det_i16[10];
+    let mut prev_val_bp: i16 = det_i16[11];
+    let mut prev_prev_val_bp: i16 = det_i16[12];
+    let mut best_peak_bp: i16 = det_i16[13];
+    let mut prev_val_dr: i16 = det_i16[14];
+    let mut prev_prev_val_dr: i16 = det_i16[15];
+    let mut best_peak_dr: i16 = det_i16[16];
+    let mut old_peak_dr: i16 = det_i16[17];
+    let mut count_since_rr: i16 = det_i16[18];
+    let mut rr1_sum: i16 = det_i16[19];
+    let mut rr2_sum: i16 = det_i16[20];
+    let mut blank_time_cnt: i16 = det_i16[21];
+    let mut sb_cnt_i: i16 = det_i16[22];
+    let mut sb_peak_bp: i16 = det_i16[23];
+    let mut sb_peak_dr: i16 = det_i16[24];
+    let mut st_mean_pk_bp: i16 = det_i16[25];
+
+    let mut th_i1: u16 = det_u16[0];
+    let mut spki: u16 = det_u16[1];
+    let mut npki: u16 = det_u16[2];
+    let mut th_i2: u16 = det_u16[3];
+    let mut peaki_temp: u16 = det_u16[4];
+    let mut st_mx_pk: u16 = det_u16[5];
+    let mut st_mean_pk: u16 = det_u16[6];
+    let mut prev_val: u16 = det_u16[7];
+    let mut prev_prev_val: u16 = det_u16[8];
+    let mut sb_peak_i: u16 = det_u16[9];
+
+    let mut rr1_p: usize = rr_ptrs[0];
+    let mut rr2_p: usize = rr_ptrs[1];
+
+    let n: usize = pre_i16.len();
+    let mut did_reset: bool = false;
+    let mut i: usize = 0;
+
+    while i < n {
+        let p_i16 = pre_i16[i];
+        let p_u16 = pre_u16[i];
+        let lpf_val: i16 = p_i16[0];
+        let hpf_val: i16 = p_i16[1];
+        let drf_val: i16 = p_i16[2];
+        let sqf_val: u16 = p_u16[0];
+        let mva_val: u16 = p_u16[1];
+
+        let mut beat_delay: i16 = 0;
+
+        let (np_bp, npp_bp, nb_bp) =
+            peak_dtc_signed(hpf_val, prev_val_bp, prev_prev_val_bp, best_peak_bp);
+        prev_val_bp = np_bp;
+        prev_prev_val_bp = npp_bp;
+        best_peak_bp = nb_bp;
+
+        let (np_dr, npp_dr, nb_dr) =
+            peak_dtc_signed(drf_val, prev_val_dr, prev_prev_val_dr, best_peak_dr);
+        prev_val_dr = np_dr;
+        prev_prev_val_dr = npp_dr;
+        best_peak_dr = nb_dr;
+
+        let (raw_peaki, np_i, npp_i) = peak_dtc_i(mva_val, prev_val, prev_prev_val);
+        prev_val = np_i;
+        prev_prev_val = npp_i;
+
+        let (peaki, n_blank, n_ptemp) = blank_time_step(raw_peaki, blank_time_cnt, peaki_temp);
+        blank_time_cnt = n_blank;
+        peaki_temp = n_ptemp;
+
+        count_since_rr = count_since_rr.wrapping_add(1);
+
+        if pt_state == START_UP || pt_state == LEARN_PH_1 {
+            if peaki > 0 {
+                if peaki > st_mx_pk {
+                    st_mx_pk = peaki;
+                }
+                if pt_state == START_UP {
+                    pt_state = LEARN_PH_1;
+                    st_mean_pk = peaki;
+                    st_mean_pk_bp = best_peak_bp;
+                } else if count_since_rr < PT2000MS {
+                    st_mean_pk = (((st_mean_pk as u32) + (peaki as u32)) >> 1) as u16;
+                    st_mean_pk_bp =
+                        (((st_mean_pk_bp as i32) + (best_peak_bp as i32)).wrapping_shr(1)) as i16;
+                } else {
+                    pt_state = LEARN_PH_2;
+                    spki = st_mx_pk >> 1;
+                    npki = st_mean_pk >> 3;
+                    let (t1, t2) = compute_th_i(spki, npki);
+                    th_i1 = t1;
+                    th_i2 = t2;
+
+                    spkf = best_peak_bp.wrapping_shr(1);
+                    npkf = st_mean_pk_bp.wrapping_shr(3);
+                    let (f1, f2) = compute_th_f(spkf, npkf);
+                    th_f1 = f1;
+                    th_f2 = f2;
+                }
+            }
+        } else if peaki > th_i1 && best_peak_bp > th_f1 {
+            if pt_state == LEARN_PH_2 {
+                let (nsi, nni, t1, t2) = update_th_i(spki, npki, peaki, false);
+                spki = nsi;
+                npki = nni;
+                th_i1 = t1;
+                th_i2 = t2;
+                let (nsf, nnf, f1, f2) = update_th_f(spkf, npkf, best_peak_bp, false);
+                spkf = nsf;
+                npkf = nnf;
+                th_f1 = f1;
+                th_f2 = f2;
+
+                beat_delay = GENERAL_DELAY + PT200MS;
+                count_since_rr = 0;
+                old_peak_dr = best_peak_dr;
+                best_peak_dr = 0;
+                best_peak_bp = 0;
+                pt_state = DETECTING;
+            } else if count_since_rr < PT360MS && best_peak_dr < old_peak_dr.wrapping_shr(2) {
+                let (nsi, nni, t1, t2) = update_th_i(spki, npki, peaki, true);
+                spki = nsi;
+                npki = nni;
+                th_i1 = t1;
+                th_i2 = t2;
+                let (nsf, nnf, f1, f2) = update_th_f(spkf, npkf, best_peak_bp, true);
+                spkf = nsf;
+                npkf = nnf;
+                th_f1 = f1;
+                th_f2 = f2;
+            } else {
+                let (nsi, nni, t1, t2) = update_th_i(spki, npki, peaki, false);
+                spki = nsi;
+                npki = nni;
+                th_i1 = t1;
+                th_i2 = t2;
+                let (nsf, nnf, f1, f2) = update_th_f(spkf, npkf, best_peak_bp, false);
+                spkf = nsf;
+                npkf = nnf;
+                th_f1 = f1;
+                th_f2 = f2;
+
+                let (p1, p2, s1, s2, rrm, rm, lo, hi, mi, hs, nti, ntf) = update_rr(
+                    rr1_buf,
+                    rr2_buf,
+                    rr1_p,
+                    rr2_p,
+                    rr1_sum,
+                    rr2_sum,
+                    rr_m,
+                    rr_low_l,
+                    rr_high_l,
+                    th_i1,
+                    th_f1,
+                    count_since_rr,
+                );
+                rr1_p = p1;
+                rr2_p = p2;
+                rr1_sum = s1;
+                rr2_sum = s2;
+                recent_rr_m = rrm;
+                rr_m = rm;
+                rr_low_l = lo;
+                rr_high_l = hi;
+                rr_missed_l = mi;
+                hr_state = hs;
+                th_i1 = nti;
+                th_f1 = ntf;
+
+                beat_delay = GENERAL_DELAY + PT200MS;
+                count_since_rr = 0;
+                old_peak_dr = best_peak_dr;
+                best_peak_dr = 0;
+                best_peak_bp = 0;
+                sb_cnt_i = 0;
+                sb_peak_bp = 0;
+                sb_peak_dr = 0;
+                sb_peak_i = 0;
+            }
+        } else if peaki > 0 {
+            let (nsi, nni, t1, t2) = update_th_i(spki, npki, peaki, true);
+            spki = nsi;
+            npki = nni;
+            th_i1 = t1;
+            th_i2 = t2;
+            let (nsf, nnf, f1, f2) = update_th_f(spkf, npkf, best_peak_bp, true);
+            spkf = nsf;
+            npkf = nnf;
+            th_f1 = f1;
+            th_f2 = f2;
+
+            if peaki > sb_peak_i && count_since_rr >= PT360MS {
+                sb_peak_i = peaki;
+                sb_peak_bp = best_peak_bp;
+                sb_peak_dr = best_peak_dr;
+                sb_cnt_i = count_since_rr;
+            }
+        }
+
+        if count_since_rr > rr_missed_l && sb_peak_i > th_i2 && pt_state == DETECTING {
+            if sb_peak_bp > th_f2 {
+                let (nsi, nni, t1, t2) = update_th_i(spki, npki, sb_peak_i, false);
+                spki = nsi;
+                npki = nni;
+                th_i1 = t1;
+                th_i2 = t2;
+                let (nsf, nnf, f1, f2) = update_th_f(spkf, npkf, sb_peak_bp, false);
+                spkf = nsf;
+                npkf = nnf;
+                th_f1 = f1;
+                th_f2 = f2;
+
+                let (p1, p2, s1, s2, rrm, rm, lo, hi, mi, hs, nti, ntf) = update_rr(
+                    rr1_buf,
+                    rr2_buf,
+                    rr1_p,
+                    rr2_p,
+                    rr1_sum,
+                    rr2_sum,
+                    rr_m,
+                    rr_low_l,
+                    rr_high_l,
+                    th_i1,
+                    th_f1,
+                    sb_cnt_i,
+                );
+                rr1_p = p1;
+                rr2_p = p2;
+                rr1_sum = s1;
+                rr2_sum = s2;
+                recent_rr_m = rrm;
+                rr_m = rm;
+                rr_low_l = lo;
+                rr_high_l = hi;
+                rr_missed_l = mi;
+                hr_state = hs;
+                th_i1 = nti;
+                th_f1 = ntf;
+
+                count_since_rr = count_since_rr.wrapping_sub(sb_cnt_i);
+                beat_delay = count_since_rr.wrapping_add(GENERAL_DELAY + PT200MS);
+                old_peak_dr = sb_peak_dr;
+                best_peak_dr = 0;
+                best_peak_bp = 0;
+                sb_cnt_i = 0;
+                sb_peak_bp = 0;
+                sb_peak_dr = 0;
+                sb_peak_i = 0;
+            }
+        }
+
+        if count_since_rr > PT4000MS {
+            did_reset = true;
+            pt_state = START_UP;
+            recent_rr_m = PT1000MS;
+            th_i1 = 0;
+            spki = 0;
+            npki = 0;
+            th_i2 = 0;
+            th_f1 = 0;
+            spkf = 0;
+            npkf = 0;
+            th_f2 = 0;
+            rr_m = PT1000MS;
+            rr_low_l = RR92PERCENT;
+            rr_high_l = RR116PERCENT;
+            rr_missed_l = RR166PERCENT;
+            hr_state = REGULAR_HR;
+            *rr1_buf = [PT1000MS; 8];
+            *rr2_buf = [PT1000MS; 8];
+            prev_val_bp = 0;
+            prev_prev_val_bp = 0;
+            best_peak_bp = 0;
+            prev_val_dr = 0;
+            prev_prev_val_dr = 0;
+            best_peak_dr = 0;
+            old_peak_dr = 0;
+            count_since_rr = 0;
+            rr1_p = 0;
+            rr2_p = 0;
+            rr1_sum = 1600;
+            rr2_sum = 1600;
+            blank_time_cnt = 0;
+            sb_cnt_i = 0;
+            sb_peak_bp = 0;
+            sb_peak_dr = 0;
+            st_mean_pk_bp = 0;
+            peaki_temp = 0;
+            st_mx_pk = 0;
+            st_mean_pk = 0;
+            prev_val = 0;
+            prev_prev_val = 0;
+            sb_peak_i = 0;
+
+            out[i] = [beat_delay as i32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        } else {
+            out[i] = [
+                beat_delay as i32,
+                lpf_val as i32,
+                hpf_val as i32,
+                drf_val as i32,
+                sqf_val as i32,
+                mva_val as i32,
+                th_i1 as i32,
+                th_f1 as i32,
+                spki as i32,
+                npki as i32,
+                spkf as i32,
+                npkf as i32,
+                hr_state as i32,
+                pt_state as i32,
+            ];
+        }
+
+        i += 1;
+    }
+
+    *det_i16 = [
+        pt_state,
+        recent_rr_m,
+        th_f1,
+        spkf,
+        npkf,
+        th_f2,
+        rr_m,
+        rr_low_l,
+        rr_high_l,
+        rr_missed_l,
+        hr_state,
+        prev_val_bp,
+        prev_prev_val_bp,
+        best_peak_bp,
+        prev_val_dr,
+        prev_prev_val_dr,
+        best_peak_dr,
+        old_peak_dr,
+        count_since_rr,
+        rr1_sum,
+        rr2_sum,
+        blank_time_cnt,
+        sb_cnt_i,
+        sb_peak_bp,
+        sb_peak_dr,
+        st_mean_pk_bp,
+    ];
+    *det_u16 = [
+        th_i1,
+        spki,
+        npki,
+        th_i2,
+        peaki_temp,
+        st_mx_pk,
+        st_mean_pk,
+        prev_val,
+        prev_prev_val,
+        sb_peak_i,
+    ];
+    *rr_ptrs = [rr1_p, rr2_p];
+    did_reset
+}
+
+#[test]
+fn detector_threshold_and_hr_checks() {
+    assert_eq!(hr_bpm_safe(200, 200), Some(60));
+    assert_eq!(hr_bpm_safe(100, 200), Some(120));
+    assert_eq!(hr_bpm_safe(0, 200), None);
+    assert_eq!(hr_bpm_safe(200, 0), None);
+
+    // SPKI < NPKI negative-difference arithmetic right shift edge case
+    let (th1, th2) = compute_th_i(10, 50);
+    assert_eq!(th1, 40);
+    assert_eq!(th2, 20);
+    let (th1b, _) = compute_th_i(0, 1);
+    assert_eq!(th1b, 0);
+}

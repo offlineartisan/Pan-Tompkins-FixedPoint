@@ -1,0 +1,17 @@
+-- Specifications for the optimized fused Pan-Tompkins pipeline:
+-- Power-of-2 bitmask ring windows (Pattern 3) + exact telescoping sums (Pattern 5) +
+-- division-free reciprocal-shift /30 + branch-minimized SQR/HP gain-down equivalence.
+
+from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+pub from Rattle.pt_preproc.specs use AllLe, hp_gain_spec, list_sum, mva_sat_sum, mva_val_spec, sqr_spec
+from RattleGenerated.Prelude use List, [], ◌++◌, ◌∷◌
+from native.List use drop, get_or, length
+
+-- Chronological 30-sample MVA window inside a 32-slot power-of-2 circular ring.
+abbrev pub ring_window : List ℕ → ℕ → ℕ → ℕ → List ℕ
+ring_window _ _ _ zero = []
+ring_window buf cap write (suc k) =
+    get_or buf ((write + cap - suc k) % cap) 0 ∷ ring_window buf cap write k
+
+abbrev pub mva32_window : List ℕ → ℕ → List ℕ
+mva32_window buf write = ring_window buf 32 write 30

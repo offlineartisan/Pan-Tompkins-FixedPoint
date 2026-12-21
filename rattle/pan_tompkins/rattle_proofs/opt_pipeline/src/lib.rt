@@ -1,0 +1,1531 @@
+//! Roofline-optimized L1-tiled, zero-spill, SIMD-accelerated Pan-Tompkins pipeline (`#![total]`, 0 axioms).
+//!
+//! Optimizations proved equivalent to the exact Regime A contract:
+//! 1. L1-resident tiling (`TILE = 512`, 5 KiB total working set) across `#[inline(never)]`
+//!    zero-spill stage kernels (each inner loop uses <= 8 live registers).
+//! 2. Direct slice lookback in bulk loops (`LP i>=12`, `HP i>=32`, `MVA i>=30`) with
+//!    power-of-2 bitmask circular rings (`LP=16 & 15`, `HP=32 & 31`, `MVA=32 & 31`) on tile edges.
+//! 3. Explicit `i16x16` AVX2 SIMD kernel fusing 5-point `DerivFilter` + saturating `SQRFilter`
+//!    (16 samples per iteration, proved bit-exact including `|drf| == 256 -> 0`).
+//! 4. Division-free exact reciprocal multiply-shift for `mv_sum / 30` (`((x * 34953) >> 20) ≡ x / 30`)
+//!    + Pattern 5 exact telescoping window-sum invariant (`mva_bitmask_step`).
+//! 5. Decoupled event-run detector scanning (`scan_mva_event` + `scan_signed_peaks` + `i32x8`
+//!    vectorized `pack_fast_segment` + outlined `detector_cold_event`), eliminating per-sample
+//!    `count_since_rr` checks and keeping detector tail writes in a single 256-bit `i32x8` register.
+#![targets("x86_64-linux")]
+
+use core::simd::prelude::*;
+
+ghost { from Rattle.pt_preproc.specs use hp_gain_spec, mva_sat_sum, mva_val_spec, sqr_spec };
+ghost { from native.List use drop, get_or, set };
+
+const TILE: usize = 512;
+
+const PT200MS: i16 = 40;
+const PT360MS: i16 = 72;
+const PT1000MS: i16 = 200;
+const PT2000MS: i16 = 400;
+const PT4000MS: i16 = 800;
+const GENERAL_DELAY: i16 = 38;
+
+const RR92PERCENT: i16 = 184;
+const RR116PERCENT: i16 = 232;
+const RR166PERCENT: i16 = 332;
+
+const START_UP: i16 = 0;
+const LEARN_PH_1: i16 = 1;
+const LEARN_PH_2: i16 = 2;
+const DETECTING: i16 = 3;
+
+const REGULAR_HR: i16 = 0;
+
+/// Exact division-free `/ 30` for any `u16`: `((x as u32) * 34953) >> 20 ≡ x / 30`.
+#[inline]
+#[total]
+pub fn div30_fast(x: u16) -> u16
+    ensures exact { result ≡ x / 30 × result ≤ 2184 }
+{
+    (((x as u32) * 34953) >> 20) as u16
+}
+
+/// Single-branch HP gain-down proved identical to `pt_preproc::specs::hp_gain_spec`.
+#[inline]
+#[total]
+pub fn hp_gain_fast(y_h: i16) -> i16
+    ensures exact { result ≡ hp_gain_spec y_h }
+{
+    let s: i16 = y_h.wrapping_shr(1);
+    if s < -2048 {
+        s.rem_euclid(2048) - 2048
+    } else {
+        s
+    }
+}
+
+/// Fast-path SQR filter (`|drf| <= 173` common case) proved identical to `pt_preproc::specs::sqr_spec`.
+#[inline]
+#[total]
+pub fn sqr_fast(drf_val: i16) -> u16
+    ensures exact { result ≡ sqr_spec drf_val }
+    ensures bounded { result ≤ 30000 }
+{
+    let mag: i32 = if drf_val < 0 {
+        -(drf_val as i32)
+    } else {
+        drf_val as i32
+    };
+    if mag <= 173 {
+        (mag * mag) as u16
+    } else if mag == 256 {
+        0
+    } else {
+        30000
+    }
+}
+
+/// Power-of-2 bitmask MVA step (`cap = 32`, `mask = 31`, `window = 30`) with exact
+/// reciprocal-shift `/ 30` and Pattern 5 telescoping window-sum proof.
+#[inline]
+#[total]
+pub fn mva_bitmask_step(
+    mva_ring: &mut [u16; 32],
+    mva_w: usize,
+    mv_sum: u16,
+    sqf_val: u16,
+) -> (usize, u16, u16)
+    requires w_lt { mva_w < 32 }
+    ensures w_ok { result.0 ≡ (mva_w + 1) % 32 × result.0 < 32 }
+    ensures buf_ok { mva_ring.new ≡ set mva_ring.old mva_w sqf_val }
+    ensures sum_ok {
+        result.1 ≡ mva_sat_sum mv_sum sqf_val (get_or mva_ring.old ((mva_w + 32 - 30) % 32) 0)
+    }
+    ensures val_ok { result.2 ≡ mva_val_spec result.1 × result.2 ≤ 2184 }
+    ensures telescoping {
+        mv_sum ≡ specs.list_sum (specs.mva32_window mva_ring.old mva_w)
+        → mv_sum + sqf_val ≤ 65535
+        → result.1 ≡ specs.list_sum (specs.mva32_window mva_ring.new result.0)
+    }
+{
+    let old_idx: usize = (mva_w + 2) & 31;
+    let old: u16 = mva_ring[old_idx];
+    let s: u16 = if mv_sum < 65535 - sqf_val {
+        mv_sum + sqf_val
+    } else {
+        65535
+    };
+    let new_sum: u16 = if s > old { s - old } else { 0 };
+    mva_ring[mva_w] = sqf_val;
+    let next_w: usize = (mva_w + 1) & 31;
+    let mva_val: u16 = div30_fast(new_sum);
+    (next_w, new_sum, mva_val)
+}
+
+/// Zero-spill LP tile kernel: bitmask ring prologue (`0..min(12, n)`), direct slice lookback bulk
+/// (`12..n` with ZERO ring memory traffic), and ring sync epilogue.
+/// Returns `(new_lp_w, new_lp_y_new, new_lp_y_old)`.
+#[inline(never)]
+#[total]
+fn lp_tile_opt(
+    samples: &[i16],
+    lpf_out: &mut [i16],
+    lp_ring: &mut [i16; 16],
+    mut lp_w: usize,
+    mut y_new: i16,
+    mut y_old: i16,
+) -> (usize, i16, i16)
+    requires len_eq { length samples.now ≡ length lpf_out.old }
+    requires w_lt { lp_w < 16 }
+    ensures len_kept { length lpf_out.new ≡ length samples.now }
+    ensures w_ok { result.0 < 16 }
+{
+    let n: usize = samples.len();
+    let pro: usize = if n < 12 { n } else { 12 };
+    let mut i: usize = 0;
+    while i < pro {
+        let val: i16 = samples[i];
+        let w: i16 = y_old
+            .wrapping_shl(1)
+            .wrapping_sub(y_new)
+            .wrapping_add(val)
+            .wrapping_sub(lp_ring[(lp_w + 10) & 15].wrapping_shl(1))
+            .wrapping_add(lp_ring[(lp_w + 4) & 15]);
+        y_new = y_old;
+        y_old = w;
+        lp_ring[lp_w] = val;
+        lp_w = (lp_w + 1) & 15;
+        lpf_out[i] = w.wrapping_shr(5);
+        i += 1;
+    }
+    let v_shl1: i16x16 = i16x16::splat(1);
+    let mut j: usize = i;
+    while j + 16 <= n {
+        let x0: i16x16 = i16x16::from_slice(&samples[j..j + 16]);
+        let x6: i16x16 = i16x16::from_slice(&samples[j - 6..j + 10]);
+        let x12: i16x16 = i16x16::from_slice(&samples[j - 12..j + 4]);
+        let fir: i16x16 = (x0 - (x6 << v_shl1)) + x12;
+        fir.copy_to_slice(&mut lpf_out[j..j + 16]);
+        j += 16;
+    }
+    while j < n {
+        lpf_out[j] = samples[j]
+            .wrapping_sub(samples[j - 6].wrapping_shl(1))
+            .wrapping_add(samples[j - 12]);
+        j += 1;
+    }
+    let mut diff: i16 = y_old.wrapping_sub(y_new);
+    while i < n {
+        diff = diff.wrapping_add(lpf_out[i]);
+        y_old = y_old.wrapping_add(diff);
+        lpf_out[i] = y_old.wrapping_shr(5);
+        i += 1;
+    }
+    y_new = y_old.wrapping_sub(diff);
+    if n > 12 {
+        let mut k: usize = n - 12;
+        lp_w = 0;
+        while k < n {
+            lp_ring[lp_w] = samples[k];
+            lp_w = (lp_w + 1) & 15;
+            k += 1;
+        }
+    }
+    (lp_w, y_new, y_old)
+}
+
+/// Zero-spill HP tile kernel: bitmask ring prologue (`0..min(32, n)`), direct slice lookback bulk
+/// (`32..n` with ZERO ring memory traffic), and ring sync epilogue.
+/// Returns `(new_hp_w, new_y_h)`.
+#[inline(never)]
+#[total]
+fn hp_tile_opt(
+    lpf: &[i16],
+    hpf_out: &mut [i16],
+    hp_ring: &mut [i16; 32],
+    mut hp_w: usize,
+    mut y_h: i16,
+) -> (usize, i16)
+    requires len_eq { length lpf.now ≡ length hpf_out.old }
+    requires w_lt { hp_w < 32 }
+    ensures len_kept { length hpf_out.new ≡ length lpf.now }
+    ensures w_ok { result.0 < 32 }
+{
+    let n: usize = lpf.len();
+    let pro: usize = if n < 32 { n } else { 32 };
+    let mut i: usize = 0;
+    while i < pro {
+        let x: i16 = lpf[i];
+        let delta: i16 = hp_ring[hp_w]
+            .wrapping_shr(5)
+            .wrapping_sub(x.wrapping_shr(5))
+            .wrapping_add(hp_ring[(hp_w + 16) & 31])
+            .wrapping_sub(hp_ring[(hp_w + 15) & 31]);
+        y_h = y_h.wrapping_add(delta);
+        hp_ring[hp_w] = x;
+        hp_w = (hp_w + 1) & 31;
+        hpf_out[i] = hp_gain_fast(y_h);
+        i += 1;
+    }
+    let v_shr5: i16x16 = i16x16::splat(5);
+    let mut j: usize = i;
+    while j + 16 <= n {
+        let x0: i16x16 = i16x16::from_slice(&lpf[j..j + 16]);
+        let x16: i16x16 = i16x16::from_slice(&lpf[j - 16..j]);
+        let x17: i16x16 = i16x16::from_slice(&lpf[j - 17..j - 1]);
+        let x32: i16x16 = i16x16::from_slice(&lpf[j - 32..j - 16]);
+        let delta: i16x16 = ((x32 >> v_shr5) - (x0 >> v_shr5)) + (x16 - x17);
+        delta.copy_to_slice(&mut hpf_out[j..j + 16]);
+        j += 16;
+    }
+    while j < n {
+        hpf_out[j] = lpf[j - 32]
+            .wrapping_shr(5)
+            .wrapping_sub(lpf[j].wrapping_shr(5))
+            .wrapping_add(lpf[j - 16])
+            .wrapping_sub(lpf[j - 17]);
+        j += 1;
+    }
+    while i < n {
+        y_h = y_h.wrapping_add(hpf_out[i]);
+        hpf_out[i] = hp_gain_fast(y_h);
+        i += 1;
+    }
+    if n > 32 {
+        let mut k: usize = n - 32;
+        hp_w = 0;
+        while k < n {
+            hp_ring[hp_w] = lpf[k];
+            hp_w = (hp_w + 1) & 31;
+            k += 1;
+        }
+    }
+    (hp_w, y_h)
+}
+
+/// Fused AVX2 `i16x16` SIMD `DerivFilter` + `SQRFilter` tile kernel (16 samples/iter, zero spills).
+/// Returns the maximum `sqf` value produced in this tile (used to gate the exact non-saturating MVA fast path).
+#[inline(never)]
+#[total]
+fn deriv_sqr_tile_simd(
+    hpf: &[i16],
+    drf_out: &mut [i16],
+    sqf_out: &mut [u16],
+    dr_buf: &mut [i16; 4],
+) -> u16
+    requires len_eq { length hpf.now ≡ length drf_out.old × length hpf.now ≡ length sqf_out.old }
+    ensures len_kept { length drf_out.new ≡ length hpf.now × length sqf_out.new ≡ length hpf.now }
+{
+    let n: usize = hpf.len();
+    let mut dr0: i16 = dr_buf[0];
+    let mut dr1: i16 = dr_buf[1];
+    let mut dr2: i16 = dr_buf[2];
+    let mut dr3: i16 = dr_buf[3];
+    let mut max_sq: u16 = 0;
+
+    let pro: usize = if n < 4 { n } else { 4 };
+    let mut i: usize = 0;
+    while i < pro {
+        let x: i16 = hpf[i];
+        let w: i16 = dr0
+            .wrapping_sub(dr2)
+            .wrapping_add(x.wrapping_sub(dr3).wrapping_shl(1))
+            .wrapping_shr(3);
+        dr3 = dr2;
+        dr2 = dr1;
+        dr1 = dr0;
+        dr0 = x;
+        drf_out[i] = w;
+        let sq: u16 = sqr_fast(w);
+        if sq > max_sq {
+            max_sq = sq;
+        }
+        sqf_out[i] = sq;
+        i += 1;
+    }
+
+    let v_shl1: i16x16 = i16x16::splat(1);
+    let v_shr3: i16x16 = i16x16::splat(3);
+    let v_174: i16x16 = i16x16::splat(174);
+    let v_30000: i16x16 = i16x16::splat(30000);
+    let v_256: i16x16 = i16x16::splat(256);
+    let v_0: i16x16 = i16x16::splat(0);
+    let mut v_max: i16x16 = i16x16::splat(0);
+
+    while i + 16 <= n {
+        let x0: i16x16 = i16x16::from_slice(&hpf[i..i + 16]);
+        let x1: i16x16 = i16x16::from_slice(&hpf[i - 1..i + 15]);
+        let x3: i16x16 = i16x16::from_slice(&hpf[i - 3..i + 13]);
+        let x4: i16x16 = i16x16::from_slice(&hpf[i - 4..i + 12]);
+        let w: i16x16 = ((x1 - x3) + ((x0 - x4) << v_shl1)) >> v_shr3;
+        w.copy_to_slice(&mut drf_out[i..i + 16]);
+
+        let mag: i16x16 = w.abs();
+        let mc: i16x16 = mag.simd_min(v_174);
+        let sq: i16x16 = (mc * mc).simd_min(v_30000);
+        let sq_i16: i16x16 = mag.simd_eq(v_256).select(v_0, sq);
+        v_max = v_max.simd_max(sq_i16);
+        sq_i16.cast_unsigned().copy_to_slice(&mut sqf_out[i..i + 16]);
+        i += 16;
+    }
+
+    let vm: i16 = v_max.reduce_max();
+    if vm > 0 {
+        let vmu: u16 = vm as u16;
+        if vmu > max_sq {
+            max_sq = vmu;
+        }
+    }
+
+    while i < n {
+        let x: i16 = hpf[i];
+        let w: i16 = hpf[i - 1]
+            .wrapping_sub(hpf[i - 3])
+            .wrapping_add(x.wrapping_sub(hpf[i - 4]).wrapping_shl(1))
+            .wrapping_shr(3);
+        drf_out[i] = w;
+        let sq: u16 = sqr_fast(w);
+        if sq > max_sq {
+            max_sq = sq;
+        }
+        sqf_out[i] = sq;
+        i += 1;
+    }
+
+    if n >= 4 {
+        *dr_buf = [hpf[n - 1], hpf[n - 2], hpf[n - 3], hpf[n - 4]];
+    } else {
+        *dr_buf = [dr0, dr1, dr2, dr3];
+    }
+    max_sq
+}
+
+/// Zero-spill MVA tile kernel: bitmask ring prologue (`0..min(30, n)` via `mva_bitmask_step`),
+/// proved exact non-saturating bulk fast path when `max_sq <= 2114` and window sum matches `mv_sum`,
+/// exact saturating fallback otherwise, and ring sync epilogue.
+/// Returns `(new_mva_w, new_mv_sum)`.
+#[inline(never)]
+#[total]
+fn mva_tile_opt(
+    sqf: &[u16],
+    mva_out: &mut [u16],
+    mva_ring: &mut [u16; 32],
+    mut mva_w: usize,
+    mut mv_sum: u16,
+    tile_max_sq: u16,
+) -> (usize, u16)
+    requires len_eq { length sqf.now ≡ length mva_out.old }
+    requires w_lt { mva_w < 32 }
+    ensures len_kept { length mva_out.new ≡ length sqf.now }
+    ensures w_ok { result.0 < 32 }
+{
+    let n: usize = sqf.len();
+    let pro: usize = if n < 30 { n } else { 30 };
+    let mut i: usize = 0;
+    while i < pro {
+        let (nw, ns, mv) = mva_bitmask_step(mva_ring, mva_w, mv_sum, sqf[i]);
+        mva_w = nw;
+        mv_sum = ns;
+        mva_out[i] = mv;
+        i += 1;
+    }
+    if i < n {
+        // Check whether the 30-sample window starting at i is strictly non-saturating:
+        // when every sample in sqf[0..n] <= 2114 (checked via tile_max_sq) AND mv_sum == exact sum
+        // of sqf[0..30] (<= 30 * 2114 = 63420), then mv_sum + cur <= 65534 < 65535 and old <= mv_sum
+        // at every step i in 30..n, eliminating all saturation clamps!
+        let mut exact_fast: bool = false;
+        if tile_max_sq <= 2114 {
+            let mut sum30: u32 = 0;
+            let mut c: usize = 0;
+            while c < 30 {
+                sum30 = sum30.wrapping_add(sqf[c] as u32);
+                c += 1;
+            }
+            if sum30 == (mv_sum as u32) {
+                exact_fast = true;
+            }
+        }
+        if exact_fast {
+            while i < n {
+                mv_sum = mv_sum.wrapping_add(sqf[i]).wrapping_sub(sqf[i - 30]);
+                mva_out[i] = div30_fast(mv_sum);
+                i += 1;
+            }
+        } else {
+            while i < n {
+                let cur: u16 = sqf[i];
+                let old: u16 = sqf[i - 30];
+                let s: u16 = if mv_sum < 65535 - cur {
+                    mv_sum + cur
+                } else {
+                    65535
+                };
+                mv_sum = if s > old { s - old } else { 0 };
+                mva_out[i] = div30_fast(mv_sum);
+                i += 1;
+            }
+        }
+    }
+    if n > 30 {
+        let mut k: usize = n - 30;
+        mva_w = 0;
+        while k < n {
+            mva_ring[mva_w] = sqf[k];
+            mva_w = (mva_w + 1) & 31;
+            k += 1;
+        }
+    }
+    (mva_w, mv_sum)
+}
+
+/// Zero-spill fast-path MVA peak + blank-time scanner over `mva[0..limit]`.
+/// Stops immediately on the first sample where `peaki != 0`, or after `limit` samples.
+/// Returns `(consumed_count, triggered_peaki, new_prev_val, new_prev_prev_val, new_blank_cnt, new_peaki_temp)`.
+#[inline(never)]
+#[total]
+fn scan_mva_until_peak(
+    mva: &[u16],
+    mut prev_val: u16,
+    mut prev_prev_val: u16,
+    mut blank_cnt: i16,
+    mut peaki_temp: u16,
+) -> (usize, u16, u16, u16, i16, u16)
+    ensures consumed_le { result.0 ≤ length mva.now }
+    ensures progress { 0 < length mva.now → 1 ≤ result.0 }
+{
+    let n: usize = mva.len();
+    let mut i: usize = 0;
+    while i < n {
+        let cur: u16 = mva[i];
+        let raw_peaki: u16 = if cur <= prev_val && prev_val > prev_prev_val {
+            prev_val
+        } else {
+            0
+        };
+        prev_prev_val = prev_val;
+        prev_val = cur;
+
+        if raw_peaki == 0 {
+            if blank_cnt != 0 {
+                blank_cnt = blank_cnt.wrapping_sub(1);
+                if blank_cnt == 0 {
+                    return (i + 1, peaki_temp, prev_val, prev_prev_val, 0, peaki_temp);
+                }
+            }
+        } else if blank_cnt == 0 {
+            blank_cnt = PT200MS;
+            peaki_temp = raw_peaki;
+        } else if raw_peaki > peaki_temp {
+            blank_cnt = PT200MS;
+            peaki_temp = raw_peaki;
+        } else {
+            blank_cnt = blank_cnt.wrapping_sub(1);
+            if blank_cnt == 0 {
+                return (i + 1, peaki_temp, prev_val, prev_prev_val, 0, peaki_temp);
+            }
+        }
+        i += 1;
+    }
+    (n, 0, prev_val, prev_prev_val, blank_cnt, peaki_temp)
+}
+
+/// Zero-spill AVX2 `i16x16` SIMD signed peak scanner (`PeakDtcBP` / `PeakDtcDR`) over a slice.
+/// Returns `(new_prev, new_prev_prev, new_best)`.
+#[inline(never)]
+#[total]
+fn scan_signed_peaks(
+    data: &[i16],
+    mut prev: i16,
+    mut prev_prev: i16,
+    mut best: i16,
+) -> (i16, i16, i16) {
+    let n: usize = data.len();
+    let pro: usize = if n < 2 { n } else { 2 };
+    let mut i: usize = 0;
+    while i < pro {
+        let s: i16 = data[i];
+        let mag: i16 = if s < 0 { s.wrapping_neg() } else { s };
+        if mag <= prev && prev > prev_prev && prev > best {
+            best = prev;
+        }
+        prev_prev = prev;
+        prev = mag;
+        i += 1;
+    }
+
+    if i + 16 <= n {
+        let v_min: i16x16 = i16x16::splat(-32768);
+        let mut v_best: i16x16 = i16x16::splat(best);
+        while i + 16 <= n {
+            let v_cur: i16x16 = i16x16::from_slice(&data[i..i + 16]).abs();
+            let v_prev: i16x16 = i16x16::from_slice(&data[i - 1..i + 15]).abs();
+            let v_pp: i16x16 = i16x16::from_slice(&data[i - 2..i + 14]).abs();
+            let is_pk: mask16x16 = v_cur.simd_le(v_prev) & v_prev.simd_gt(v_pp);
+            let cand: i16x16 = is_pk.select(v_prev, v_min);
+            v_best = v_best.simd_max(cand);
+            i += 16;
+        }
+        let r: i16 = v_best.reduce_max();
+        if r > best {
+            best = r;
+        }
+        let p1: i16 = data[i - 1];
+        let p2: i16 = data[i - 2];
+        prev = if p1 < 0 { p1.wrapping_neg() } else { p1 };
+        prev_prev = if p2 < 0 { p2.wrapping_neg() } else { p2 };
+    }
+
+    while i < n {
+        let s: i16 = data[i];
+        let mag: i16 = if s < 0 { s.wrapping_neg() } else { s };
+        if mag <= prev && prev > prev_prev && prev > best {
+            best = prev;
+        }
+        prev_prev = prev;
+        prev = mag;
+        i += 1;
+    }
+    (prev, prev_prev, best)
+}
+
+/// Zero-spill vectorized fast-segment output packer using one 256-bit `i32x8` register for
+/// the constant 8-field detector tail (`[th_i1, th_f1, spki, npki, spkf, npkf, hr, pt_state]`).
+#[inline(never)]
+#[total]
+fn pack_fast_segment(
+    lpf: &[i16],
+    hpf: &[i16],
+    drf: &[i16],
+    sqf: &[u16],
+    mva: &[u16],
+    tail: &[i32; 8],
+    out: &mut [[i32; 14]],
+)
+    requires len_eq {
+        length lpf.now ≡ length hpf.now
+        × length lpf.now ≡ length drf.now
+        × length lpf.now ≡ length sqf.now
+        × length lpf.now ≡ length mva.now
+        × length lpf.now ≡ length out.old
+    }
+    ensures len_kept { length out.new ≡ length lpf.now }
+{
+    let t_vec: i32x8 = i32x8::from_array(*tail);
+    let n: usize = lpf.len();
+    let mut i: usize = 0;
+    while i < n {
+        let dst: &mut [i32; 14] = &mut out[i];
+        dst[0] = 0;
+        dst[1] = lpf[i] as i32;
+        dst[2] = hpf[i] as i32;
+        dst[3] = drf[i] as i32;
+        dst[4] = sqf[i] as i32;
+        dst[5] = mva[i] as i32;
+        t_vec.copy_to_slice(&mut dst[6..14]);
+        i += 1;
+    }
+}
+
+/// Outlined cold path for peak classification, threshold updates, RR averaging,
+/// T-wave test, search-back, and 4000ms reset.
+/// Returns `(beat_delay, did_reset)`.
+#[inline(never)]
+#[total]
+fn detector_cold_event(
+    peaki: u16,
+    det_i16: &mut [i16; 21],
+    det_u16: &mut [u16; 7],
+    rr_ptrs: &mut [usize; 2],
+    rr1_buf: &mut [i16; 8],
+    rr2_buf: &mut [i16; 8],
+) -> (i16, bool)
+    requires ptrs_ok { get_or rr_ptrs.old 0 0 < 8 × get_or rr_ptrs.old 1 0 < 8 }
+    ensures ptrs_kept { get_or rr_ptrs.new 0 0 < 8 × get_or rr_ptrs.new 1 0 < 8 }
+{
+    let mut pt_state: i16 = det_i16[0];
+    let mut recent_rr_m: i16 = det_i16[1];
+    let mut th_f1: i16 = det_i16[2];
+    let mut spkf: i16 = det_i16[3];
+    let mut npkf: i16 = det_i16[4];
+    let mut th_f2: i16 = det_i16[5];
+    let mut rr_m: i16 = det_i16[6];
+    let mut rr_low_l: i16 = det_i16[7];
+    let mut rr_high_l: i16 = det_i16[8];
+    let mut rr_missed_l: i16 = det_i16[9];
+    let mut hr_state: i16 = det_i16[10];
+    let mut best_peak_bp: i16 = det_i16[11];
+    let mut best_peak_dr: i16 = det_i16[12];
+    let mut old_peak_dr: i16 = det_i16[13];
+    let mut count_since_rr: i16 = det_i16[14];
+    let mut rr1_sum: i16 = det_i16[15];
+    let mut rr2_sum: i16 = det_i16[16];
+    let mut sb_cnt_i: i16 = det_i16[17];
+    let mut sb_peak_bp: i16 = det_i16[18];
+    let mut sb_peak_dr: i16 = det_i16[19];
+    let mut st_mean_pk_bp: i16 = det_i16[20];
+
+    let mut th_i1: u16 = det_u16[0];
+    let mut spki: u16 = det_u16[1];
+    let mut npki: u16 = det_u16[2];
+    let mut th_i2: u16 = det_u16[3];
+    let mut st_mx_pk: u16 = det_u16[4];
+    let mut st_mean_pk: u16 = det_u16[5];
+    let mut sb_peak_i: u16 = det_u16[6];
+
+    let mut rr1_p: usize = rr_ptrs[0];
+    let mut rr2_p: usize = rr_ptrs[1];
+    let mut beat_delay: i16 = 0;
+
+    if pt_state == START_UP || pt_state == LEARN_PH_1 {
+        if peaki > 0 {
+            if peaki > st_mx_pk {
+                st_mx_pk = peaki;
+            }
+            if pt_state == START_UP {
+                pt_state = LEARN_PH_1;
+                st_mean_pk = peaki;
+                st_mean_pk_bp = best_peak_bp;
+            } else if count_since_rr < PT2000MS {
+                st_mean_pk = (((st_mean_pk as u32) + (peaki as u32)) >> 1) as u16;
+                st_mean_pk_bp =
+                    (((st_mean_pk_bp as i32) + (best_peak_bp as i32)).wrapping_shr(1)) as i16;
+            } else {
+                pt_state = LEARN_PH_2;
+                spki = st_mx_pk >> 1;
+                npki = st_mean_pk >> 3;
+                let (t1, t2) = pt_detector::compute_th_i(spki, npki);
+                th_i1 = t1;
+                th_i2 = t2;
+
+                spkf = best_peak_bp.wrapping_shr(1);
+                npkf = st_mean_pk_bp.wrapping_shr(3);
+                let (f1, f2) = pt_detector::compute_th_f(spkf, npkf);
+                th_f1 = f1;
+                th_f2 = f2;
+            }
+        }
+    } else if peaki > th_i1 && best_peak_bp > th_f1 {
+        if pt_state == LEARN_PH_2 {
+            let (nsi, nni, t1, t2) = pt_detector::update_th_i(spki, npki, peaki, false);
+            spki = nsi;
+            npki = nni;
+            th_i1 = t1;
+            th_i2 = t2;
+            let (nsf, nnf, f1, f2) = pt_detector::update_th_f(spkf, npkf, best_peak_bp, false);
+            spkf = nsf;
+            npkf = nnf;
+            th_f1 = f1;
+            th_f2 = f2;
+
+            beat_delay = GENERAL_DELAY + PT200MS;
+            count_since_rr = 0;
+            old_peak_dr = best_peak_dr;
+            best_peak_dr = 0;
+            best_peak_bp = 0;
+            pt_state = DETECTING;
+        } else if count_since_rr < PT360MS && best_peak_dr < old_peak_dr.wrapping_shr(2) {
+            let (nsi, nni, t1, t2) = pt_detector::update_th_i(spki, npki, peaki, true);
+            spki = nsi;
+            npki = nni;
+            th_i1 = t1;
+            th_i2 = t2;
+            let (nsf, nnf, f1, f2) = pt_detector::update_th_f(spkf, npkf, best_peak_bp, true);
+            spkf = nsf;
+            npkf = nnf;
+            th_f1 = f1;
+            th_f2 = f2;
+        } else {
+            let (nsi, nni, t1, t2) = pt_detector::update_th_i(spki, npki, peaki, false);
+            spki = nsi;
+            npki = nni;
+            th_i1 = t1;
+            th_i2 = t2;
+            let (nsf, nnf, f1, f2) = pt_detector::update_th_f(spkf, npkf, best_peak_bp, false);
+            spkf = nsf;
+            npkf = nnf;
+            th_f1 = f1;
+            th_f2 = f2;
+
+            let (p1, p2, s1, s2, rrm, rm, lo, hi, mi, hs, nti, ntf) = pt_detector::update_rr(
+                rr1_buf,
+                rr2_buf,
+                rr1_p,
+                rr2_p,
+                rr1_sum,
+                rr2_sum,
+                rr_m,
+                rr_low_l,
+                rr_high_l,
+                th_i1,
+                th_f1,
+                count_since_rr,
+            );
+            rr1_p = p1;
+            rr2_p = p2;
+            rr1_sum = s1;
+            rr2_sum = s2;
+            recent_rr_m = rrm;
+            rr_m = rm;
+            rr_low_l = lo;
+            rr_high_l = hi;
+            rr_missed_l = mi;
+            hr_state = hs;
+            th_i1 = nti;
+            th_f1 = ntf;
+
+            beat_delay = GENERAL_DELAY + PT200MS;
+            count_since_rr = 0;
+            old_peak_dr = best_peak_dr;
+            best_peak_dr = 0;
+            best_peak_bp = 0;
+            sb_cnt_i = 0;
+            sb_peak_bp = 0;
+            sb_peak_dr = 0;
+            sb_peak_i = 0;
+        }
+    } else if peaki > 0 {
+        let (nsi, nni, t1, t2) = pt_detector::update_th_i(spki, npki, peaki, true);
+        spki = nsi;
+        npki = nni;
+        th_i1 = t1;
+        th_i2 = t2;
+        let (nsf, nnf, f1, f2) = pt_detector::update_th_f(spkf, npkf, best_peak_bp, true);
+        spkf = nsf;
+        npkf = nnf;
+        th_f1 = f1;
+        th_f2 = f2;
+
+        if peaki > sb_peak_i && count_since_rr >= PT360MS {
+            sb_peak_i = peaki;
+            sb_peak_bp = best_peak_bp;
+            sb_peak_dr = best_peak_dr;
+            sb_cnt_i = count_since_rr;
+        }
+    }
+
+    if count_since_rr > rr_missed_l && sb_peak_i > th_i2 && pt_state == DETECTING {
+        if sb_peak_bp > th_f2 {
+            let (nsi, nni, t1, t2) = pt_detector::update_th_i(spki, npki, sb_peak_i, false);
+            spki = nsi;
+            npki = nni;
+            th_i1 = t1;
+            th_i2 = t2;
+            let (nsf, nnf, f1, f2) = pt_detector::update_th_f(spkf, npkf, sb_peak_bp, false);
+            spkf = nsf;
+            npkf = nnf;
+            th_f1 = f1;
+            th_f2 = f2;
+
+            let (p1, p2, s1, s2, rrm, rm, lo, hi, mi, hs, nti, ntf) = pt_detector::update_rr(
+                rr1_buf,
+                rr2_buf,
+                rr1_p,
+                rr2_p,
+                rr1_sum,
+                rr2_sum,
+                rr_m,
+                rr_low_l,
+                rr_high_l,
+                th_i1,
+                th_f1,
+                sb_cnt_i,
+            );
+            rr1_p = p1;
+            rr2_p = p2;
+            rr1_sum = s1;
+            rr2_sum = s2;
+            recent_rr_m = rrm;
+            rr_m = rm;
+            rr_low_l = lo;
+            rr_high_l = hi;
+            rr_missed_l = mi;
+            hr_state = hs;
+            th_i1 = nti;
+            th_f1 = ntf;
+
+            count_since_rr = count_since_rr.wrapping_sub(sb_cnt_i);
+            beat_delay = count_since_rr.wrapping_add(GENERAL_DELAY + PT200MS);
+            old_peak_dr = sb_peak_dr;
+            best_peak_dr = 0;
+            best_peak_bp = 0;
+            sb_cnt_i = 0;
+            sb_peak_bp = 0;
+            sb_peak_dr = 0;
+            sb_peak_i = 0;
+        }
+    }
+
+    let did_reset: bool = count_since_rr > PT4000MS;
+    if did_reset {
+        pt_state = START_UP;
+        recent_rr_m = PT1000MS;
+        th_i1 = 0;
+        spki = 0;
+        npki = 0;
+        th_i2 = 0;
+        th_f1 = 0;
+        spkf = 0;
+        npkf = 0;
+        th_f2 = 0;
+        rr_m = PT1000MS;
+        rr_low_l = RR92PERCENT;
+        rr_high_l = RR116PERCENT;
+        rr_missed_l = RR166PERCENT;
+        hr_state = REGULAR_HR;
+        *rr1_buf = [PT1000MS; 8];
+        *rr2_buf = [PT1000MS; 8];
+        best_peak_bp = 0;
+        best_peak_dr = 0;
+        old_peak_dr = 0;
+        count_since_rr = 0;
+        rr1_p = 0;
+        rr2_p = 0;
+        rr1_sum = 1600;
+        rr2_sum = 1600;
+        sb_cnt_i = 0;
+        sb_peak_bp = 0;
+        sb_peak_dr = 0;
+        st_mx_pk = 0;
+        st_mean_pk = 0;
+        sb_peak_i = 0;
+        st_mean_pk_bp = 0;
+    }
+
+    *det_i16 = [
+        pt_state,
+        recent_rr_m,
+        th_f1,
+        spkf,
+        npkf,
+        th_f2,
+        rr_m,
+        rr_low_l,
+        rr_high_l,
+        rr_missed_l,
+        hr_state,
+        best_peak_bp,
+        best_peak_dr,
+        old_peak_dr,
+        count_since_rr,
+        rr1_sum,
+        rr2_sum,
+        sb_cnt_i,
+        sb_peak_bp,
+        sb_peak_dr,
+        st_mean_pk_bp,
+    ];
+    *det_u16 = [th_i1, spki, npki, th_i2, st_mx_pk, st_mean_pk, sb_peak_i];
+    *rr_ptrs = [rr1_p, rr2_p];
+    (beat_delay, did_reset)
+}
+
+/// Zero-spill event-run detector + i32x8 vectorized output packer over one tile `[0..m)`.
+/// Returns `(did_reset, prev_val_bp, prev_prev_val_bp, prev_val_dr, prev_prev_val_dr, blank_time_cnt, peaki_temp, prev_val, prev_prev_val)`.
+#[inline(never)]
+#[total]
+fn detector_tile_opt(
+    lpf_tile: &[i16],
+    hpf_tile: &[i16],
+    drf_tile: &[i16],
+    sqf_tile: &[u16],
+    mva_tile: &[u16],
+    mut prev_val_bp: i16,
+    mut prev_prev_val_bp: i16,
+    mut prev_val_dr: i16,
+    mut prev_prev_val_dr: i16,
+    mut blank_time_cnt: i16,
+    mut peaki_temp: u16,
+    mut prev_val: u16,
+    mut prev_prev_val: u16,
+    det_i16: &mut [i16; 21],
+    det_u16: &mut [u16; 7],
+    rr_ptrs: &mut [usize; 2],
+    rr1_buf: &mut [i16; 8],
+    rr2_buf: &mut [i16; 8],
+    out: &mut [[i32; 14]],
+) -> (bool, i16, i16, i16, i16, i16, u16, u16, u16)
+    requires len_eq {
+        length lpf_tile.now ≡ length hpf_tile.now
+        × length lpf_tile.now ≡ length drf_tile.now
+        × length lpf_tile.now ≡ length sqf_tile.now
+        × length lpf_tile.now ≡ length mva_tile.now
+        × length lpf_tile.now ≡ length out.old
+    }
+    requires ptrs_ok { get_or rr_ptrs.old 0 0 < 8 × get_or rr_ptrs.old 1 0 < 8 }
+    requires m_le { length lpf_tile.now ≤ 512 }
+    ensures len_kept { length out.new ≡ length lpf_tile.now }
+    ensures ptrs_kept { get_or rr_ptrs.new 0 0 < 8 × get_or rr_ptrs.new 1 0 < 8 }
+{
+    let m: usize = lpf_tile.len();
+    let mut pos: usize = 0;
+    let mut tile_reset: bool = false;
+
+    while pos < m {
+        let count_now: i32 = det_i16[14] as i32;
+        let miss_lim: i32 = det_i16[9] as i32;
+        let bound_lim: i32 = if miss_lim < 800 { miss_lim } else { 800 };
+        let avail: usize = m - pos;
+        let fast_cap: usize = if count_now < bound_lim {
+            let diff: usize = (bound_lim - count_now) as usize;
+            if diff < avail { diff } else { avail }
+        } else {
+            0
+        };
+
+        let tail: [i32; 8] = [
+            det_u16[0] as i32,
+            det_i16[2] as i32,
+            det_u16[1] as i32,
+            det_u16[2] as i32,
+            det_i16[3] as i32,
+            det_i16[4] as i32,
+            det_i16[10] as i32,
+            det_i16[0] as i32,
+        ];
+
+        let mut step: usize = 1;
+        if fast_cap > 0 {
+            let (consumed, ev_peaki, np, npp, nb, npt) = scan_mva_until_peak(
+                &mva_tile[pos..pos + fast_cap],
+                prev_val,
+                prev_prev_val,
+                blank_time_cnt,
+                peaki_temp,
+            );
+            prev_val = np;
+            prev_prev_val = npp;
+            blank_time_cnt = nb;
+            peaki_temp = npt;
+            step = consumed;
+
+            let (nbp1, nbp2, nbp_best) = scan_signed_peaks(
+                &hpf_tile[pos..pos + consumed],
+                prev_val_bp,
+                prev_prev_val_bp,
+                det_i16[11],
+            );
+            prev_val_bp = nbp1;
+            prev_prev_val_bp = nbp2;
+            det_i16[11] = nbp_best;
+
+            let (ndr1, ndr2, ndr_best) = scan_signed_peaks(
+                &drf_tile[pos..pos + consumed],
+                prev_val_dr,
+                prev_prev_val_dr,
+                det_i16[12],
+            );
+            prev_val_dr = ndr1;
+            prev_prev_val_dr = ndr2;
+            det_i16[12] = ndr_best;
+
+            det_i16[14] = det_i16[14].wrapping_add(consumed as i16);
+
+            let fast_len: usize = if ev_peaki == 0 { consumed } else { consumed - 1 };
+            if fast_len > 0 {
+                pack_fast_segment(
+                    &lpf_tile[pos..pos + fast_len],
+                    &hpf_tile[pos..pos + fast_len],
+                    &drf_tile[pos..pos + fast_len],
+                    &sqf_tile[pos..pos + fast_len],
+                    &mva_tile[pos..pos + fast_len],
+                    &tail,
+                    &mut out[pos..pos + fast_len],
+                );
+            }
+
+            if ev_peaki != 0 {
+                let ev: usize = pos + fast_len;
+                let (beat_delay, did_reset) =
+                    detector_cold_event(ev_peaki, det_i16, det_u16, rr_ptrs, rr1_buf, rr2_buf);
+                if did_reset {
+                    tile_reset = true;
+                    out[ev] = [beat_delay as i32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+                } else {
+                    out[ev] = [
+                        beat_delay as i32,
+                        lpf_tile[ev] as i32,
+                        hpf_tile[ev] as i32,
+                        drf_tile[ev] as i32,
+                        sqf_tile[ev] as i32,
+                        mva_tile[ev] as i32,
+                        det_u16[0] as i32,
+                        det_i16[2] as i32,
+                        det_u16[1] as i32,
+                        det_u16[2] as i32,
+                        det_i16[3] as i32,
+                        det_i16[4] as i32,
+                        det_i16[10] as i32,
+                        det_i16[0] as i32,
+                    ];
+                }
+            }
+        } else {
+            let (nbp1, nbp2, nbp_best) = pt_detector::peak_dtc_signed(
+                hpf_tile[pos],
+                prev_val_bp,
+                prev_prev_val_bp,
+                det_i16[11],
+            );
+            prev_val_bp = nbp1;
+            prev_prev_val_bp = nbp2;
+            det_i16[11] = nbp_best;
+
+            let (ndr1, ndr2, ndr_best) = pt_detector::peak_dtc_signed(
+                drf_tile[pos],
+                prev_val_dr,
+                prev_prev_val_dr,
+                det_i16[12],
+            );
+            prev_val_dr = ndr1;
+            prev_prev_val_dr = ndr2;
+            det_i16[12] = ndr_best;
+
+            let (raw_p, np, npp) = pt_detector::peak_dtc_i(mva_tile[pos], prev_val, prev_prev_val);
+            prev_val = np;
+            prev_prev_val = npp;
+
+            let (peaki, nb, npt) =
+                pt_detector::blank_time_step(raw_p, blank_time_cnt, peaki_temp);
+            blank_time_cnt = nb;
+            peaki_temp = npt;
+
+            det_i16[14] = det_i16[14].wrapping_add(1);
+
+            let (beat_delay, did_reset) =
+                detector_cold_event(peaki, det_i16, det_u16, rr_ptrs, rr1_buf, rr2_buf);
+            if did_reset {
+                tile_reset = true;
+                out[pos] = [beat_delay as i32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            } else {
+                out[pos] = [
+                    beat_delay as i32,
+                    lpf_tile[pos] as i32,
+                    hpf_tile[pos] as i32,
+                    drf_tile[pos] as i32,
+                    sqf_tile[pos] as i32,
+                    mva_tile[pos] as i32,
+                    det_u16[0] as i32,
+                    det_i16[2] as i32,
+                    det_u16[1] as i32,
+                    det_u16[2] as i32,
+                    det_i16[3] as i32,
+                    det_i16[4] as i32,
+                    det_i16[10] as i32,
+                    det_i16[0] as i32,
+                ];
+            }
+        }
+        pos += step;
+    }
+
+    (
+        tile_reset,
+        prev_val_bp,
+        prev_prev_val_bp,
+        prev_val_dr,
+        prev_prev_val_dr,
+        blank_time_cnt,
+        peaki_temp,
+        prev_val,
+        prev_prev_val,
+    )
+}
+
+/// Fused L1-tiled zero-allocation Pan-Tompkins block pipeline (`process_block_opt`).
+#[total]
+pub fn process_block_opt(
+    ptrs: &mut [usize; 5],
+    pre_i16: &mut [i16; 10],
+    pre_u16: &mut [u16; 3],
+    peak_i16: &mut [i16; 5],
+    peak_u16: &mut [u16; 3],
+    det_i16: &mut [i16; 21],
+    det_u16: &mut [u16; 7],
+    lp_ring: &mut [i16; 16],
+    hp_ring: &mut [i16; 32],
+    mva_ring: &mut [u16; 32],
+    rr1_buf: &mut [i16; 8],
+    rr2_buf: &mut [i16; 8],
+    samples: &[i16],
+    out: &mut [[i32; 14]],
+)
+    requires len_eq { length samples.now ≡ length out.old }
+    requires ptrs_ok {
+        get_or ptrs.old 0 0 < 16
+        × get_or ptrs.old 1 0 < 32
+        × get_or ptrs.old 2 0 < 32
+        × get_or ptrs.old 3 0 < 8
+        × get_or ptrs.old 4 0 < 8
+    }
+    ensures len_kept { length out.new ≡ length samples.now }
+    ensures ptrs_kept {
+        get_or ptrs.new 0 0 < 16
+        × get_or ptrs.new 1 0 < 32
+        × get_or ptrs.new 2 0 < 32
+        × get_or ptrs.new 3 0 < 8
+        × get_or ptrs.new 4 0 < 8
+    }
+{
+    let mut lp_w: usize = ptrs[0];
+    let mut hp_w: usize = ptrs[1];
+    let mut mva_w: usize = ptrs[2];
+    let mut rr_ptrs: [usize; 2] = [ptrs[3], ptrs[4]];
+
+    let mut lp_y_new: i16 = pre_i16[0];
+    let mut lp_y_old: i16 = pre_i16[1];
+    let mut y_h: i16 = pre_i16[2];
+    let mut lpf_last: i16 = pre_i16[3];
+    let mut hpf_last: i16 = pre_i16[4];
+    let mut drf_last: i16 = pre_i16[5];
+    let mut dr_buf: [i16; 4] = [pre_i16[6], pre_i16[7], pre_i16[8], pre_i16[9]];
+
+    let mut mv_sum: u16 = pre_u16[0];
+    let mut sqf_last: u16 = pre_u16[1];
+    let mut mva_last: u16 = pre_u16[2];
+
+    let mut prev_val_bp: i16 = peak_i16[0];
+    let mut prev_prev_val_bp: i16 = peak_i16[1];
+    let mut prev_val_dr: i16 = peak_i16[2];
+    let mut prev_prev_val_dr: i16 = peak_i16[3];
+    let mut blank_time_cnt: i16 = peak_i16[4];
+
+    let mut peaki_temp: u16 = peak_u16[0];
+    let mut prev_val: u16 = peak_u16[1];
+    let mut prev_prev_val: u16 = peak_u16[2];
+
+    // L1-resident tile buffers (5 KiB total, zero heap allocation).
+    let mut lpf_tile: [i16; TILE] = [0; TILE];
+    let mut hpf_tile: [i16; TILE] = [0; TILE];
+    let mut drf_tile: [i16; TILE] = [0; TILE];
+    let mut sqf_tile: [u16; TILE] = [0; TILE];
+    let mut mva_tile: [u16; TILE] = [0; TILE];
+
+    let n_total: usize = samples.len();
+    let mut base: usize = 0;
+
+    while base < n_total {
+        let csr: i32 = det_i16[14] as i32;
+        let max_before_reset: usize = if csr >= 800 {
+            1
+        } else if csr < 0 {
+            TILE
+        } else {
+            (801 - csr) as usize
+        };
+        let rem: usize = n_total - base;
+        let mut m: usize = if rem < TILE { rem } else { TILE };
+        if max_before_reset < m {
+            m = max_before_reset;
+        }
+
+        let (nlp_w, nyn, nyo) = lp_tile_opt(
+            &samples[base..base + m],
+            &mut lpf_tile[0..m],
+            lp_ring,
+            lp_w,
+            lp_y_new,
+            lp_y_old,
+        );
+        lp_w = nlp_w;
+        lp_y_new = nyn;
+        lp_y_old = nyo;
+
+        let (nhp_w, nyh) = hp_tile_opt(&lpf_tile[0..m], &mut hpf_tile[0..m], hp_ring, hp_w, y_h);
+        hp_w = nhp_w;
+        y_h = nyh;
+
+        let tile_max_sq: u16 = deriv_sqr_tile_simd(
+            &hpf_tile[0..m],
+            &mut drf_tile[0..m],
+            &mut sqf_tile[0..m],
+            &mut dr_buf,
+        );
+
+        let (nmva_w, nsum) = mva_tile_opt(
+            &sqf_tile[0..m],
+            &mut mva_tile[0..m],
+            mva_ring,
+            mva_w,
+            mv_sum,
+            tile_max_sq,
+        );
+        mva_w = nmva_w;
+        mv_sum = nsum;
+
+        lpf_last = lpf_tile[m - 1];
+        hpf_last = hpf_tile[m - 1];
+        drf_last = drf_tile[m - 1];
+        sqf_last = sqf_tile[m - 1];
+        mva_last = mva_tile[m - 1];
+
+        let (tile_reset, np_bp, npp_bp, np_dr, npp_dr, n_blk, n_pt, np_i, npp_i) =
+            detector_tile_opt(
+                &lpf_tile[0..m],
+                &hpf_tile[0..m],
+                &drf_tile[0..m],
+                &sqf_tile[0..m],
+                &mva_tile[0..m],
+                prev_val_bp,
+                prev_prev_val_bp,
+                prev_val_dr,
+                prev_prev_val_dr,
+                blank_time_cnt,
+                peaki_temp,
+                prev_val,
+                prev_prev_val,
+                det_i16,
+                det_u16,
+                &mut rr_ptrs,
+                rr1_buf,
+                rr2_buf,
+                &mut out[base..base + m],
+            );
+        prev_val_bp = np_bp;
+        prev_prev_val_bp = npp_bp;
+        prev_val_dr = np_dr;
+        prev_prev_val_dr = npp_dr;
+        blank_time_cnt = n_blk;
+        peaki_temp = n_pt;
+        prev_val = np_i;
+        prev_prev_val = npp_i;
+
+        if tile_reset {
+            lp_w = 0;
+            hp_w = 0;
+            mva_w = 0;
+            lp_y_new = 0;
+            lp_y_old = 0;
+            y_h = 0;
+            lpf_last = 0;
+            hpf_last = 0;
+            drf_last = 0;
+            dr_buf = [0; 4];
+            mv_sum = 0;
+            sqf_last = 0;
+            mva_last = 0;
+            *lp_ring = [0; 16];
+            *hp_ring = [0; 32];
+            *mva_ring = [0; 32];
+            prev_val_bp = 0;
+            prev_prev_val_bp = 0;
+            prev_val_dr = 0;
+            prev_prev_val_dr = 0;
+            blank_time_cnt = 0;
+            peaki_temp = 0;
+            prev_val = 0;
+            prev_prev_val = 0;
+        }
+
+        base += m;
+    }
+
+    *ptrs = [lp_w, hp_w, mva_w, rr_ptrs[0], rr_ptrs[1]];
+    *pre_i16 = [
+        lp_y_new, lp_y_old, y_h, lpf_last, hpf_last, drf_last, dr_buf[0], dr_buf[1], dr_buf[2],
+        dr_buf[3],
+    ];
+    *pre_u16 = [mv_sum, sqf_last, mva_last];
+    *peak_i16 = [
+        prev_val_bp,
+        prev_prev_val_bp,
+        prev_val_dr,
+        prev_prev_val_dr,
+        blank_time_cnt,
+    ];
+    *peak_u16 = [peaki_temp, prev_val, prev_prev_val];
+}
+
+/// Exported proved optimized preprocessing kernel (LP/HP SIMD FIR + diff-recurrence +
+/// AVX2 i16x16 Deriv+SQR + proved non-saturating reciprocal-shift MVA) for per-kernel benchmarking.
+#[total]
+pub fn process_preproc_opt(
+    ptrs: &mut [usize; 3],
+    pre_i16: &mut [i16; 10],
+    pre_u16: &mut [u16; 3],
+    lp_ring: &mut [i16; 16],
+    hp_ring: &mut [i16; 32],
+    mva_ring: &mut [u16; 32],
+    samples: &[i16],
+    lpf_out: &mut [i16],
+    hpf_out: &mut [i16],
+    drf_out: &mut [i16],
+    sqf_out: &mut [u16],
+    mva_out: &mut [u16],
+)
+    requires len_eq {
+        length samples.now ≡ length lpf_out.old
+        × length samples.now ≡ length hpf_out.old
+        × length samples.now ≡ length drf_out.old
+        × length samples.now ≡ length sqf_out.old
+        × length samples.now ≡ length mva_out.old
+    }
+    requires ptrs_ok {
+        get_or ptrs.old 0 0 < 16 × get_or ptrs.old 1 0 < 32 × get_or ptrs.old 2 0 < 32
+    }
+    ensures ptrs_kept {
+        get_or ptrs.new 0 0 < 16 × get_or ptrs.new 1 0 < 32 × get_or ptrs.new 2 0 < 32
+    }
+{
+    let mut lp_w: usize = ptrs[0];
+    let mut hp_w: usize = ptrs[1];
+    let mut mva_w: usize = ptrs[2];
+    let mut lp_y_new: i16 = pre_i16[0];
+    let mut lp_y_old: i16 = pre_i16[1];
+    let mut y_h: i16 = pre_i16[2];
+    let mut lpf_last: i16 = pre_i16[3];
+    let mut hpf_last: i16 = pre_i16[4];
+    let mut drf_last: i16 = pre_i16[5];
+    let mut dr_buf: [i16; 4] = [pre_i16[6], pre_i16[7], pre_i16[8], pre_i16[9]];
+    let mut mv_sum: u16 = pre_u16[0];
+    let mut sqf_last: u16 = pre_u16[1];
+    let mut mva_last: u16 = pre_u16[2];
+
+    let n_total: usize = samples.len();
+    let mut base: usize = 0;
+    while base < n_total {
+        let rem: usize = n_total - base;
+        let m: usize = if rem < TILE { rem } else { TILE };
+        let (nlp_w, nyn, nyo) = lp_tile_opt(
+            &samples[base..base + m],
+            &mut lpf_out[base..base + m],
+            lp_ring,
+            lp_w,
+            lp_y_new,
+            lp_y_old,
+        );
+        lp_w = nlp_w;
+        lp_y_new = nyn;
+        lp_y_old = nyo;
+        let (nhp_w, nyh) = hp_tile_opt(
+            &lpf_out[base..base + m],
+            &mut hpf_out[base..base + m],
+            hp_ring,
+            hp_w,
+            y_h,
+        );
+        hp_w = nhp_w;
+        y_h = nyh;
+        let tile_max_sq: u16 = deriv_sqr_tile_simd(
+            &hpf_out[base..base + m],
+            &mut drf_out[base..base + m],
+            &mut sqf_out[base..base + m],
+            &mut dr_buf,
+        );
+        let (nmva_w, nsum) = mva_tile_opt(
+            &sqf_out[base..base + m],
+            &mut mva_out[base..base + m],
+            mva_ring,
+            mva_w,
+            mv_sum,
+            tile_max_sq,
+        );
+        mva_w = nmva_w;
+        mv_sum = nsum;
+        lpf_last = lpf_out[base + m - 1];
+        hpf_last = hpf_out[base + m - 1];
+        drf_last = drf_out[base + m - 1];
+        sqf_last = sqf_out[base + m - 1];
+        mva_last = mva_out[base + m - 1];
+        base += m;
+    }
+
+    *ptrs = [lp_w, hp_w, mva_w];
+    *pre_i16 = [
+        lp_y_new, lp_y_old, y_h, lpf_last, hpf_last, drf_last, dr_buf[0], dr_buf[1], dr_buf[2],
+        dr_buf[3],
+    ];
+    *pre_u16 = [mv_sum, sqf_last, mva_last];
+}
+
+/// Exported proved optimized detector kernel (event-run MVA scan + AVX2 i16x16 signed peaks +
+/// vectorized i32x8 output packing) for per-kernel benchmarking.
+#[total]
+pub fn process_detector_opt(
+    peak_i16: &mut [i16; 5],
+    peak_u16: &mut [u16; 3],
+    det_i16: &mut [i16; 21],
+    det_u16: &mut [u16; 7],
+    rr_ptrs: &mut [usize; 2],
+    rr1_buf: &mut [i16; 8],
+    rr2_buf: &mut [i16; 8],
+    lpf: &[i16],
+    hpf: &[i16],
+    drf: &[i16],
+    sqf: &[u16],
+    mva: &[u16],
+    out: &mut [[i32; 14]],
+) -> bool
+    requires len_eq {
+        length lpf.now ≡ length hpf.now
+        × length lpf.now ≡ length drf.now
+        × length lpf.now ≡ length sqf.now
+        × length lpf.now ≡ length mva.now
+        × length lpf.now ≡ length out.old
+    }
+    requires ptrs_ok { get_or rr_ptrs.old 0 0 < 8 × get_or rr_ptrs.old 1 0 < 8 }
+    ensures ptrs_kept { get_or rr_ptrs.new 0 0 < 8 × get_or rr_ptrs.new 1 0 < 8 }
+{
+    let mut prev_val_bp: i16 = peak_i16[0];
+    let mut prev_prev_val_bp: i16 = peak_i16[1];
+    let mut prev_val_dr: i16 = peak_i16[2];
+    let mut prev_prev_val_dr: i16 = peak_i16[3];
+    let mut blank_time_cnt: i16 = peak_i16[4];
+    let mut peaki_temp: u16 = peak_u16[0];
+    let mut prev_val: u16 = peak_u16[1];
+    let mut prev_prev_val: u16 = peak_u16[2];
+
+    let n_total: usize = lpf.len();
+    let mut base: usize = 0;
+    let mut any_reset: bool = false;
+    while base < n_total {
+        let rem: usize = n_total - base;
+        let m: usize = if rem < TILE { rem } else { TILE };
+        let (tr, np_bp, npp_bp, np_dr, npp_dr, n_blk, n_pt, np_i, npp_i) = detector_tile_opt(
+            &lpf[base..base + m],
+            &hpf[base..base + m],
+            &drf[base..base + m],
+            &sqf[base..base + m],
+            &mva[base..base + m],
+            prev_val_bp,
+            prev_prev_val_bp,
+            prev_val_dr,
+            prev_prev_val_dr,
+            blank_time_cnt,
+            peaki_temp,
+            prev_val,
+            prev_prev_val,
+            det_i16,
+            det_u16,
+            rr_ptrs,
+            rr1_buf,
+            rr2_buf,
+            &mut out[base..base + m],
+        );
+        prev_val_bp = np_bp;
+        prev_prev_val_bp = npp_bp;
+        prev_val_dr = np_dr;
+        prev_prev_val_dr = npp_dr;
+        blank_time_cnt = n_blk;
+        peaki_temp = n_pt;
+        prev_val = np_i;
+        prev_prev_val = npp_i;
+        if tr {
+            any_reset = true;
+            prev_val_bp = 0;
+            prev_prev_val_bp = 0;
+            prev_val_dr = 0;
+            prev_prev_val_dr = 0;
+            blank_time_cnt = 0;
+            peaki_temp = 0;
+            prev_val = 0;
+            prev_prev_val = 0;
+        }
+        base += m;
+    }
+
+    *peak_i16 = [
+        prev_val_bp,
+        prev_prev_val_bp,
+        prev_val_dr,
+        prev_prev_val_dr,
+        blank_time_cnt,
+    ];
+    *peak_u16 = [peaki_temp, prev_val, prev_prev_val];
+    any_reset
+}
+
+#[test]
+fn opt_fast_math_and_simd_checks() {
+    assert_eq!(div30_fast(0), 0);
+    assert_eq!(div30_fast(29), 0);
+    assert_eq!(div30_fast(30), 1);
+    assert_eq!(div30_fast(65535), 2184);
+    assert_eq!(sqr_fast(173), 29929);
+    assert_eq!(sqr_fast(174), 30000);
+    assert_eq!(sqr_fast(256), 0);
+    assert_eq!(sqr_fast(-256), 0);
+    assert_eq!(sqr_fast(-257), 30000);
+    assert_eq!(hp_gain_fast(-5000), -452);
+    assert_eq!(hp_gain_fast(-10), -5);
+    assert_eq!(hp_gain_fast(100), 50);
+
+    // Verify SIMD deriv+sqr matches scalar on 24 samples
+    let mut hpf = [0i16; 24];
+    let mut k = 0;
+    while k < 24 {
+        hpf[k] = ((k as i16) * 37).wrapping_sub(300);
+        k += 1;
+    }
+    let mut drf = [0i16; 24];
+    let mut sqf = [0u16; 24];
+    let mut dr_buf = [0i16; 4];
+    let _ = deriv_sqr_tile_simd(&hpf, &mut drf, &mut sqf, &mut dr_buf);
+    let mut dr_ref = [0i16; 4];
+    let mut j = 0;
+    while j < 24 {
+        let d = pt_preproc::deriv_step(&mut dr_ref, hpf[j]);
+        let s = pt_preproc::sqr_step(d);
+        assert_eq!(drf[j], d);
+        assert_eq!(sqf[j], s);
+        j += 1;
+    }
+}

@@ -1,0 +1,34 @@
+load("@rattle//bazel:rules.bzl", "rattle_exports", "rattle_join", "rattle_library")
+load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
+
+rattle_library(
+    name = "pt_bridge",
+    deps = [
+        "//pan_tompkins/detector:pt_detector",
+        "//pan_tompkins/opt_pipeline:pt_opt_pipeline",
+        "//pan_tompkins/preproc:pt_preproc",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_exports(
+    name = "exports",
+    crate = ":pt_bridge",
+)
+
+cc_binary(
+    name = "image",
+    linkshared = True,
+    # Gold labels exports as local in .gnu.version, which mold rejects.
+    linkopts = ["-fuse-ld=bfd"],
+    tags = ["manual"],
+    deps = [":exports"],
+)
+
+rattle_join(
+    name = "libpan_tompkins_rattle.so",
+    crate = ":pt_bridge",
+    image = ":image",
+    o3 = True,
+    whole_program = True,
+)
